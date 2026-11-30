@@ -15,16 +15,93 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "cJSON.h"
+#include "psa/crypto.h"
 #include <string.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include "lwip/sockets.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "esp_memory_utils.h"
+#endif
 
 #ifdef CONFIG_ML_ENABLE_CELLULAR
 #include "ml_cellular.h"
 #endif
 
 static const char *TAG = "microlink";
+
+#define ML_STOP_TIMEOUT_MS 15000
+
+static portMUX_TYPE derp_stack_diag_lock = portMUX_INITIALIZER_UNLOCKED;
+static microlink_derp_stack_diag_t derp_stack_diag = {
+    .version = 1, .requested_stack_bytes = ML_TASK_DERP_TX_STACK,
+};
+
+void microlink_derp_stack_get_diagnostics(microlink_derp_stack_diag_t *out) {
+    if (!out) return;
+    portENTER_CRITICAL(&derp_stack_diag_lock);
+    *out = derp_stack_diag;
+    portEXIT_CRITICAL(&derp_stack_diag_lock);
+}
+
+#if CONFIG_IDF_TARGET_ESP32S31
+void ml_derp_stack_note_running(const void *marker) {
+    const bool rtc = esp_ptr_in_rtc_dram_fast(marker);
+    const bool internal = esp_ptr_internal(marker);
+    const bool dma = esp_ptr_dma_capable(marker);
+    portENTER_CRITICAL(&derp_stack_diag_lock);
+    derp_stack_diag.marker_address = (uintptr_t)marker;
+    derp_stack_diag.marker_rtc = rtc;
+    derp_stack_diag.marker_internal = internal;
+    derp_stack_diag.marker_dma = dma;
+    portEXIT_CRITICAL(&derp_stack_diag_lock);
+}
+#endif
+
+static BaseType_t create_derp_task(microlink_t *ml) {
+#if CONFIG_IDF_TARGET_ESP32S31
+    portENTER_CRITICAL(&derp_stack_diag_lock);
+    derp_stack_diag.selected_pool = 0;
+    derp_stack_diag.marker_address = 0;
+    derp_stack_diag.marker_rtc = 0;
+    derp_stack_diag.marker_internal = 0;
+    derp_stack_diag.marker_dma = 0;
+    portEXIT_CRITICAL(&derp_stack_diag_lock);
+    uint32_t selected_pool = 1;
+    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
+        ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE,
+        MALLOC_CAP_RTCRAM | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (ret != pdPASS) {
+        selected_pool = 2;
+        ret = xTaskCreatePinnedToCoreWithCaps(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
+            ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    portENTER_CRITICAL(&derp_stack_diag_lock);
+    if (ret == pdPASS) derp_stack_diag.selected_pool = selected_pool;
+    else ++derp_stack_diag.create_failures;
+    portEXIT_CRITICAL(&derp_stack_diag_lock);
+    return ret;
+#else
+    return xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
+        ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
+#endif
+}
+
+static void drain_packet_queue(QueueHandle_t queue) {
+    ml_rx_packet_t packet;
+    while (queue && xQueueReceive(queue, &packet, 0) == pdTRUE) free(packet.data);
+}
+
+static void drain_peer_queue(QueueHandle_t queue) {
+    ml_peer_update_t *update;
+    while (queue && xQueueReceive(queue, &update, 0) == pdTRUE) free(update);
+}
+
+static void drain_derp_queue(QueueHandle_t queue) {
+    ml_derp_tx_item_t item;
+    while (queue && xQueueReceive(queue, &item, 0) == pdTRUE) free(item.data);
+}
 
 /* NVS keys */
 #define NVS_NAMESPACE       "microlink"
@@ -156,6 +233,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         ESP_LOGE(TAG, "Invalid config: auth_key required");
         return NULL;
     }
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "PSA crypto initialization failed");
+        return NULL;
+    }
 
     /* Route cJSON to PSRAM */
     cJSON_Hooks hooks = {
@@ -274,7 +355,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->events = xEventGroupCreate();
     if (!ml->events) {
         ESP_LOGE(TAG, "Failed to create event group");
-        free(ml);
+        microlink_destroy(ml);
         return NULL;
     }
 
@@ -285,10 +366,11 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_rx_queue = xQueueCreate(ML_STUN_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
     ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
     ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
+    ml->derp_map_lock = xSemaphoreCreateMutex();
 
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
-        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue) {
-        ESP_LOGE(TAG, "Failed to create queues");
+        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue || !ml->derp_map_lock) {
+        ESP_LOGE(TAG, "Failed to create queues/map mutex");
         microlink_destroy(ml);
         return NULL;
     }
@@ -304,6 +386,17 @@ esp_err_t microlink_start(microlink_t *ml) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    xEventGroupClearBits(ml->events, ML_EVT_SHUTDOWN_REQUEST | ML_EVT_TASK_EXITED_MASK |
+                                         ML_EVT_COORD_REGISTERED | ML_EVT_DERP_CONNECTED | ML_EVT_WG_READY |
+                                         ML_EVT_DERP_CONNECT_REQ | ML_EVT_DERP_RECONNECT);
+    ml->lifecycle_expected = 0;
+    drain_derp_queue(ml->derp_tx_queue);
+    drain_packet_queue(ml->disco_rx_queue);
+    drain_packet_queue(ml->wg_rx_queue);
+    drain_packet_queue(ml->stun_rx_queue);
+    drain_peer_queue(ml->peer_update_queue);
+    ml_coord_cmd_t stale_cmd;
+    while (xQueueReceive(ml->coord_cmd_queue, &stale_cmd, 0) == pdTRUE) {}
     ml->state = ML_STATE_WIFI_WAIT;
 
     /* Set WiFi TX power if configured */
@@ -374,29 +467,32 @@ skip_bsd_socket:
                                    ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create net_io task");
-        return ESP_FAIL;
+        goto start_failure;
     }
+    ml->lifecycle_expected |= ML_EVT_NET_IO_EXITED;
 
-    ret = xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
+    ret = create_derp_task(ml);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create derp_tx task");
-        return ESP_FAIL;
+        goto start_failure;
     }
+    ml->lifecycle_expected |= ML_EVT_DERP_TX_EXITED;
 
     ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
                                    ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create coord task");
-        return ESP_FAIL;
+        goto start_failure;
     }
+    ml->lifecycle_expected |= ML_EVT_COORD_EXITED;
 
     ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr", ML_TASK_WG_MGR_STACK,
                                    ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create wg_mgr task");
-        return ESP_FAIL;
+        goto start_failure;
     }
+    ml->lifecycle_expected |= ML_EVT_WG_MGR_EXITED;
 
     /* WiFi is expected to be connected before microlink_start() is called.
      * Signal the event so coord/wg_mgr tasks proceed immediately. */
@@ -413,6 +509,10 @@ skip_bsd_socket:
 
     ESP_LOGI(TAG, "All tasks started");
     return ESP_OK;
+
+start_failure:
+    microlink_stop(ml);
+    return ESP_FAIL;
 }
 
 esp_err_t microlink_rebind(microlink_t *ml) {
@@ -463,7 +563,7 @@ esp_err_t microlink_rebind(microlink_t *ml) {
 
     /* Step 5: Recreate DISCO UDP socket on the new interface */
 #ifdef CONFIG_ML_ZERO_COPY_WG
-    ml_zerocopy_deinit(ml);
+    if (ml_zerocopy_deinit(ml) != ESP_OK) return ESP_FAIL;
     if (ml_zerocopy_init(ml) == ESP_OK) {
         ESP_LOGI(TAG, "Rebind: zero-copy DISCO PCB recreated");
         goto rebind_wg_update;
@@ -508,16 +608,48 @@ rebind_wg_update:
 esp_err_t microlink_stop(microlink_t *ml) {
     if (!ml) return ESP_ERR_INVALID_ARG;
 
+    if (ml->state == ML_STATE_IDLE && ml->lifecycle_expected == 0) return ESP_OK;
+
+#if CONFIG_IDF_TARGET_ESP32S31
+    /* An owner cannot join itself. Preserve all resources for an external retry. */
+    const TaskHandle_t caller = xTaskGetCurrentTaskHandle();
+    if ((ml->net_io_task && caller == ml->net_io_task) ||
+        (ml->derp_tx_task && caller == ml->derp_tx_task) ||
+        (ml->coord_task && caller == ml->coord_task) ||
+        (ml->wg_mgr_task && caller == ml->wg_mgr_task)) {
+        xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+
     ESP_LOGI(TAG, "Stopping...");
     xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
+    ml_coord_cmd_t disconnect = ML_CMD_DISCONNECT;
+    if (ml->coord_cmd_queue) xQueueSend(ml->coord_cmd_queue, &disconnect, 0);
+    if (ml->coord_sock >= 0) shutdown(ml->coord_sock, SHUT_RDWR);
+    if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
+    if (ml->disco_sock4 >= 0) shutdown(ml->disco_sock4, SHUT_RDWR);
+    if (ml->stun_sock >= 0) shutdown(ml->stun_sock, SHUT_RDWR);
+    if (ml->stun_sock6 >= 0) shutdown(ml->stun_sock6, SHUT_RDWR);
 
-    /* Wait for tasks to exit (they check ML_EVT_SHUTDOWN_REQUEST).
-     * Tasks call vTaskDelete(NULL) to self-delete, so we must NOT call
-     * vTaskDelete() on them again — that causes a crash in uxListRemove
-     * because the task's list node is already invalid. Just wait and
-     * NULL the handles. */
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    const EventBits_t exited = xEventGroupWaitBits(ml->events, ml->lifecycle_expected,
+                                                     pdFALSE, pdTRUE, pdMS_TO_TICKS(ML_STOP_TIMEOUT_MS));
+    if ((exited & ml->lifecycle_expected) != ml->lifecycle_expected) {
+        ESP_LOGE(TAG, "Stop timed out waiting for task cleanup");
+        return ESP_ERR_TIMEOUT;
+    }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+    /* All owners finished cleanup. External caps delete synchronously suspends
+     * the parked DERP task and frees its stack/TCB without a cleanup allocation. */
+    if (ml->derp_tx_task) {
+        vTaskDeleteWithCaps(ml->derp_tx_task);
+        ml->derp_tx_task = NULL;
+        portENTER_CRITICAL(&derp_stack_diag_lock);
+        ++derp_stack_diag.external_joins;
+        portEXIT_CRITICAL(&derp_stack_diag_lock);
+    }
+#endif
     ml->net_io_task = NULL;
     ml->derp_tx_task = NULL;
     ml->coord_task = NULL;
@@ -530,13 +662,20 @@ esp_err_t microlink_stop(microlink_t *ml) {
 
     /* Clean up zero-copy PCB if active */
 #ifdef CONFIG_ML_ZERO_COPY_WG
-    ml_zerocopy_deinit(ml);
+    if (ml_zerocopy_deinit(ml) != ESP_OK) return ESP_ERR_TIMEOUT;
 #endif
 
     /* Close sockets */
     if (ml->disco_sock4 >= 0) { ml_close_sock(ml->disco_sock4); ml->disco_sock4 = -1; }
     if (ml->stun_sock >= 0) { ml_close_sock(ml->stun_sock); ml->stun_sock = -1; }
     if (ml->stun_sock6 >= 0) { ml_close_sock(ml->stun_sock6); ml->stun_sock6 = -1; }
+
+    drain_derp_queue(ml->derp_tx_queue);
+    drain_packet_queue(ml->disco_rx_queue);
+    drain_packet_queue(ml->wg_rx_queue);
+    drain_packet_queue(ml->stun_rx_queue);
+    drain_peer_queue(ml->peer_update_queue);
+    ml->lifecycle_expected = 0;
 
     ml->state = ML_STATE_IDLE;
     ESP_LOGI(TAG, "Stopped");
@@ -546,7 +685,10 @@ esp_err_t microlink_stop(microlink_t *ml) {
 void microlink_destroy(microlink_t *ml) {
     if (!ml) return;
 
-    microlink_stop(ml);
+    if (microlink_stop(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Destroy deferred until all tasks exit");
+        return;
+    }
 
     /* Deinitialize peer NVS */
     ml_peer_nvs_deinit();
@@ -564,6 +706,8 @@ void microlink_destroy(microlink_t *ml) {
     if (ml->stun_rx_queue) vQueueDelete(ml->stun_rx_queue);
     if (ml->coord_cmd_queue) vQueueDelete(ml->coord_cmd_queue);
     if (ml->peer_update_queue) vQueueDelete(ml->peer_update_queue);
+    /* stop() above confirmed every owner task exited before deleting this. */
+    if (ml->derp_map_lock) vSemaphoreDelete(ml->derp_map_lock);
 
     /* Delete event group */
     if (ml->events) vEventGroupDelete(ml->events);

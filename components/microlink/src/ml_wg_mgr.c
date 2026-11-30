@@ -24,8 +24,12 @@
 #include "lwip/ip_addr.h"
 #include "lwip/ip.h"
 #include "lwip/tcpip.h"
+#include "lwip/udp.h"
 #include "nacl_box.h"
 #include "wireguardif.h"
+#include "wireguardif_rx_stats.h"
+#include "wireguardif_owner.h"
+#include "wireguardif_diag.h"
 #include "wireguard.h"
 #include "mbedtls/base64.h"
 #include <string.h>
@@ -59,6 +63,23 @@ static inline bool is_lan_ip(uint32_t ip) {
            (((ip >> 16) & 0xFFF0) == 0xAC10);          /* 172.16-31.x.x */
 }
 
+/* Cached metadata only; never hold this lock across WG calls or logging. */
+static portMUX_TYPE ml_peer_path_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static microlink_peer_path_diag_t ml_peer_path_diag = { .version = 1 };
+
+static void peer_path_count(uint32_t *counter) {
+    portENTER_CRITICAL(&ml_peer_path_diag_mux);
+    ++*counter;
+    portEXIT_CRITICAL(&ml_peer_path_diag_mux);
+}
+
+void microlink_peer_path_get_diagnostics(microlink_peer_path_diag_t *out) {
+    if (!out) return;
+    portENTER_CRITICAL(&ml_peer_path_diag_mux);
+    *out = ml_peer_path_diag;
+    portEXIT_CRITICAL(&ml_peer_path_diag_mux);
+}
+
 /* Pending DISCO probe tracking */
 typedef struct {
     uint8_t txid[DISCO_TXID_LEN];
@@ -66,11 +87,22 @@ typedef struct {
     uint16_t dest_port;
     uint64_t sent_ms;
     int peer_index;
+    uint8_t disco_key[32];  /* Identity at probe creation, not a reusable slot. */
     bool active;
 } disco_probe_t;
 
 #define MAX_PENDING_PROBES 32
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
+
+/* Retire transactions before slot reuse, including remove/re-add of one key. */
+static void disco_cancel_peer_probes(int peer_idx) {
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (pending_probes[i].active && pending_probes[i].peer_index == peer_idx) {
+            peer_path_count(&ml_peer_path_diag.probe_cancelled);
+            pending_probes[i].active = false;
+        }
+    }
+}
 
 /* ============================================================================
  * Base64 Key Encoding (wireguard-lwip API requires base64 keys)
@@ -124,13 +156,13 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
     if (!ml || !ml->derp.connected) {
+        wireguardif_tx_packet_note(4, data, len, ERR_CONN);
         ESP_LOGW(TAG, "DERP output cb: not connected, dropping %d bytes", (int)len);
         return ERR_CONN;
     }
 
-    /* Log WG handshake initiations with key and one-time hex dump */
+    /* Do not log key or handshake material. */
     if (len >= 4 && data[0] == 0x01) {
-        static int init_dump_count = 0;
         const char *hostname = "?";
         for (int i = 0; i < ml->peer_count; i++) {
             if (memcmp(ml->peers[i].public_key, peer_public_key, 32) == 0) {
@@ -138,35 +170,7 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                 break;
             }
         }
-        ESP_LOGI(TAG, "WG INIT -> %s len=%d key=%02x%02x%02x%02x%02x%02x%02x%02x",
-                 hostname, (int)len,
-                 peer_public_key[0], peer_public_key[1],
-                 peer_public_key[2], peer_public_key[3],
-                 peer_public_key[4], peer_public_key[5],
-                 peer_public_key[6], peer_public_key[7]);
-
-        /* Dump first handshake fully for byte-level verification */
-        if (init_dump_count < 1 && len == 148) {
-            init_dump_count++;
-            /* WG handshake init: type(1) reserved(3) sender(4) ephemeral(32)
-             * enc_static(48) enc_timestamp(28) mac1(16) mac2(16) = 148 */
-            ESP_LOGI(TAG, "  type=%02x res=%02x%02x%02x sender=%02x%02x%02x%02x",
-                     data[0], data[1], data[2], data[3],
-                     data[4], data[5], data[6], data[7]);
-            ESP_LOGI(TAG, "  ephemeral=%02x%02x%02x%02x...%02x%02x%02x%02x",
-                     data[8], data[9], data[10], data[11],
-                     data[36], data[37], data[38], data[39]);
-            ESP_LOGI(TAG, "  mac1=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
-                     data[116], data[117], data[118], data[119],
-                     data[120], data[121], data[122], data[123],
-                     data[124], data[125], data[126], data[127],
-                     data[128], data[129], data[130], data[131]);
-            ESP_LOGI(TAG, "  mac2=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
-                     data[132], data[133], data[134], data[135],
-                     data[136], data[137], data[138], data[139],
-                     data[140], data[141], data[142], data[143],
-                     data[144], data[145], data[146], data[147]);
-        }
+        ESP_LOGI(TAG, "WG handshake initiated for %s (%d bytes)", hostname, (int)len);
     }
 
     esp_err_t err = ml_derp_queue_send(ml, peer_public_key, data, len);
@@ -180,6 +184,48 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
  * a message to the TCPIP thread and waits, which deadlocks if we're already
  * on that thread. */
 static struct udp_pcb *s_wg_output_pcb = NULL;
+
+typedef struct {
+    microlink_t *ml;
+    SemaphoreHandle_t done;
+    bool complete;
+} wg_cleanup_ctx_t;
+
+static void wg_cleanup_in_tcpip(void *arg) {
+    wg_cleanup_ctx_t *ctx = (wg_cleanup_ctx_t *)arg;
+    struct netif *netif = (struct netif *)ctx->ml->wg_netif;
+    if (netif) {
+        wireguardif_shutdown(netif);
+        netif_set_link_down(netif);
+        netif_set_down(netif);
+        netif_remove(netif);
+        free(netif);
+        ctx->ml->wg_netif = NULL;
+    }
+    if (s_wg_output_pcb) {
+        udp_remove(s_wg_output_pcb);
+        s_wg_output_pcb = NULL;
+    }
+    ctx->complete = true;
+    xSemaphoreGive(ctx->done);
+}
+
+static bool wg_cleanup_interface(microlink_t *ml) {
+    if (!ml->wg_netif && !s_wg_output_pcb) return true;
+    wg_cleanup_ctx_t ctx = {
+        .ml = ml,
+        .done = xSemaphoreCreateBinary(),
+        .complete = false,
+    };
+    if (!ctx.done) return false;
+    if (tcpip_callback(wg_cleanup_in_tcpip, &ctx) != ERR_OK) {
+        vSemaphoreDelete(ctx.done);
+        return false;
+    }
+    xSemaphoreTake(ctx.done, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done);
+    return ctx.complete;
+}
 
 static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
                                 const uint8_t *data, size_t len, void *ctx) {
@@ -195,7 +241,8 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
              (int)dest_port,
              len >= 1 ? data[0] : -1);
 
-    /* Use raw PCB to send — safe from any thread context */
+    /* Only reached while the WG owner holds the core or runs on TCPIP. */
+    LWIP_ASSERT_CORE_LOCKED();
     if (!s_wg_output_pcb) return ERR_CONN;
 
     struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
@@ -206,7 +253,10 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
     IP_SET_TYPE_VAL(dst, IPADDR_TYPE_V4);
     ip4_addr_set_u32(ip_2_ip4(&dst), dest_ip);  /* already network byte order */
 
+    static unsigned tx_before, tx_after;
+    wireguardif_diag("udp_before_send", p, &tx_before);
     err_t err = udp_sendto(s_wg_output_pcb, p, &dst, dest_port);
+    wireguardif_diag("udp_after_send", p, &tx_after);
     pbuf_free(p);
     return err;
 }
@@ -215,7 +265,19 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
  * WireGuard Interface Initialization
  * ========================================================================== */
 
+typedef struct { microlink_t *ml; esp_err_t result; } wg_init_interface_ctx;
+static esp_err_t wg_init_interface(microlink_t *ml);
+static void wg_init_interface_owner_cb(void *arg) {
+    wg_init_interface_ctx *c = arg;
+    c->result = wg_init_interface(c->ml);
+}
 static esp_err_t wg_init_interface(microlink_t *ml) {
+    if (!wireguardif_owner_current()) {
+        wg_init_interface_ctx c = { .ml = ml, .result = ESP_FAIL };
+        err_t dispatch = wireguardif_owner_call(wg_init_interface_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : ESP_FAIL;
+    }
+
     /* Convert our WG private key to base64 */
     char privkey_b64[64];
     key_to_base64(ml->wg_private_key, privkey_b64, sizeof(privkey_b64));
@@ -315,14 +377,9 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
         struct wireguard_device *dev = (struct wireguard_device *)netif->state;
         if (dev) {
             bool match = (memcmp(dev->public_key, ml->wg_public_key, 32) == 0);
-            ESP_LOGI(TAG, "WG device pubkey: %02x%02x%02x%02x... %s ml->wg_public_key",
-                     dev->public_key[0], dev->public_key[1],
-                     dev->public_key[2], dev->public_key[3],
-                     match ? "MATCHES" : "MISMATCH!");
+            ESP_LOGI(TAG, "WG device public-key consistency: %s", match ? "match" : "mismatch");
             if (!match) {
-                ESP_LOGE(TAG, "  Expected: %02x%02x%02x%02x...",
-                         ml->wg_public_key[0], ml->wg_public_key[1],
-                         ml->wg_public_key[2], ml->wg_public_key[3]);
+                ESP_LOGE(TAG, "WireGuard device public-key mismatch");
             }
         }
     }
@@ -331,7 +388,20 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     return ESP_OK;
 }
 
+typedef struct { microlink_t *ml; esp_err_t result; } wg_update_vpn_ip_ctx;
+static void wg_update_vpn_ip(microlink_t *ml);
+static void wg_update_vpn_ip_owner_cb(void *arg) {
+    wg_update_vpn_ip_ctx *c = arg;
+    wg_update_vpn_ip(c->ml);
+}
 static void wg_update_vpn_ip(microlink_t *ml) {
+    if (!wireguardif_owner_current()) {
+        wg_update_vpn_ip_ctx c = { .ml = ml, .result = ESP_FAIL };
+        err_t dispatch = wireguardif_owner_call(wg_update_vpn_ip_owner_cb, &c);
+        (void)dispatch;
+        return;
+    }
+
     if (ml->wg_netif && ml->vpn_ip != 0) {
         struct netif *netif = (struct netif *)ml->wg_netif;
         uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
@@ -345,6 +415,127 @@ static void wg_update_vpn_ip(microlink_t *ml) {
 /* ============================================================================
  * Peer Management (owned exclusively by this task)
  * ========================================================================== */
+
+typedef struct {
+    struct netif *netif;
+    u8_t index;
+    const uint8_t *key;
+    bool clear_active;
+    bool key_match;
+} wg_peer_owner_ctx;
+static void wg_peer_state_in_owner(void *arg) {
+    wg_peer_owner_ctx *c = arg;
+    struct wireguard_device *dev = c->netif->state;
+    if (dev && c->index < WIREGUARD_MAX_PEERS) {
+        if (c->clear_active) dev->peers[c->index].active = false;
+        if (c->key) c->key_match = memcmp(dev->peers[c->index].public_key, c->key, 32) == 0;
+    }
+}
+static bool wg_peer_key_matches(struct netif *netif, u8_t index, const uint8_t *key) {
+    wg_peer_owner_ctx c = { .netif = netif, .index = index, .key = key };
+    return wireguardif_owner_call(wg_peer_state_in_owner, &c) == ERR_OK && c.key_match;
+}
+
+/* Identity replacement retires only the cached route, in the WG owner.
+ * Do not touch session keys, counters, initiation state, timers or active. */
+typedef struct {
+    struct netif *netif;
+    int index;
+    uint8_t expected_key[32];
+} wg_retire_route_ctx;
+static void wg_retire_route_in_owner(void *arg) {
+    wg_retire_route_ctx *c = (wg_retire_route_ctx *)arg;
+    if (!c->netif || !c->netif->state || c->index < 0 || c->index >= WIREGUARD_MAX_PEERS) return;
+    struct wireguard_device *dev = (struct wireguard_device *)c->netif->state;
+    struct wireguard_peer *peer = &dev->peers[c->index];
+    if (!peer->valid || memcmp(peer->public_key, c->expected_key, 32) != 0) return;
+    ip_addr_set_any(false, &peer->ip);
+    ip_addr_set_any(false, &peer->connect_ip);
+    peer->port = 0;
+    peer->connect_port = 0;
+}
+static void wg_retire_route(struct netif *netif, int index, const uint8_t *key) {
+    wg_retire_route_ctx c = { .netif = netif, .index = index };
+    memcpy(c.expected_key, key, 32);
+    if (wireguardif_owner_call(wg_retire_route_in_owner, &c) != ERR_OK)
+        peer_path_count(&ml_peer_path_diag.owner_error);
+}
+
+/* Serialize PONG path promotion with all WireGuard state changes. A direct
+ * discovery must neither replace a live initiation nor rekey a valid session. */
+typedef struct {
+    struct netif *netif;
+    int index;
+    uint8_t expected_key[32];
+    ip_addr_t endpoint;
+    u16_t port;
+    bool tried;
+    bool started;
+} wg_direct_path_ctx;
+
+static void wg_direct_path_in_owner(void *arg) {
+    wg_direct_path_ctx *c = (wg_direct_path_ctx *)arg;
+    if (!c->netif || !c->netif->state ||
+        c->index < 0 || c->index >= WIREGUARD_MAX_PEERS) {
+        peer_path_count(&ml_peer_path_diag.invalid_state);
+        return;
+    }
+    struct wireguard_device *dev = (struct wireguard_device *)c->netif->state;
+    struct wireguard_peer *peer = &dev->peers[c->index];
+    if (!peer->valid) {
+        peer_path_count(&ml_peer_path_diag.invalid_state);
+        return;
+    }
+    if (memcmp(peer->public_key, c->expected_key, 32) != 0) {
+        peer_path_count(&ml_peer_path_diag.key_mismatch);
+        return;
+    }
+
+    if (peer->curr_keypair.valid || peer->prev_keypair.valid) {
+        /* Endpoint-only promotion: retain keys, initiation, timers and active. */
+        peer->connect_ip = c->endpoint;
+        peer->connect_port = c->port;
+        peer->ip = c->endpoint;
+        peer->port = c->port;
+        peer_path_count(&ml_peer_path_diag.endpoint_promoted);
+        return;
+    }
+    if (peer->handshake.valid && peer->handshake.initiator &&
+        !wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)) {
+        peer_path_count(&ml_peer_path_diag.pending_deferred);
+        return;
+    }
+
+    peer->connect_ip = c->endpoint;
+    peer->connect_port = c->port;
+    if (c->tried) return;
+    bool was_active = peer->active;
+    c->started = wireguardif_connect(c->netif, (u8_t)c->index) == ERR_OK;
+    peer_path_count(c->started ? &ml_peer_path_diag.oneshot_requested :
+                                &ml_peer_path_diag.connect_error);
+    /* Preserve an application's retry request, but do not create unsolicited
+     * infinite retries when discovery starts a passive peer's one-shot. */
+    peer->active = was_active;
+}
+
+static void wg_promote_direct_path(microlink_t *ml, ml_peer_t *p,
+                                   uint32_t ip, uint16_t port) {
+    wg_direct_path_ctx c = {
+        .netif = (struct netif *)ml->wg_netif,
+        .index = p->wg_peer_index,
+        .port = port,
+        .tried = p->tried_initial_handshake,
+    };
+    memcpy(c.expected_key, p->public_key, sizeof(c.expected_key));
+    IP_SET_TYPE_VAL(c.endpoint, IPADDR_TYPE_V4);
+    ip4_addr_set_u32(ip_2_ip4(&c.endpoint), htonl(ip));
+    err_t dispatch = wireguardif_owner_call(wg_direct_path_in_owner, &c);
+    if (dispatch != ERR_OK) peer_path_count(&ml_peer_path_diag.owner_error);
+    if (dispatch == ERR_OK && c.started) {
+        p->tried_initial_handshake = true;
+        ESP_LOGI(TAG, "WG one-shot handshake to %s (first direct path)", p->hostname);
+    }
+}
 
 static int find_peer_by_key(microlink_t *ml, const uint8_t *pubkey) {
     for (int i = 0; i < ml->peer_count; i++) {
@@ -382,6 +573,26 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     /* Check if peer already exists */
     int idx = find_peer_by_key(ml, update->public_key);
+    bool existing = idx >= 0;
+    bool same_identity = existing && ml->peers[idx].vpn_ip == update->vpn_ip &&
+        memcmp(ml->peers[idx].disco_key, update->disco_key, 32) == 0;
+    /* Identity equality preserves tracking, but cold NVS/rebuild state and
+     * newly advertised endpoints still need the existing immediate discovery. */
+    bool initial_discovery = !same_identity;
+    if (same_identity) {
+        const ml_peer_t *old = &ml->peers[idx];
+        bool live_discovery = old->wg_peer_index >= 0 &&
+            (old->has_direct_path || old->best_ip || old->trust_until_ms ||
+             old->last_ping_sent_ms || old->last_pong_recv_ms || old->last_send_ms ||
+             old->last_upgrade_ms || old->tried_initial_handshake);
+        bool endpoints_changed = old->endpoint_count != update->endpoint_count;
+        for (int i = 0; !endpoints_changed && i < update->endpoint_count && i < ML_MAX_ENDPOINTS; ++i) {
+            endpoints_changed = old->endpoints[i].ip != update->endpoints[i].ip ||
+                old->endpoints[i].port != update->endpoints[i].port ||
+                old->endpoints[i].is_ipv6 != update->endpoints[i].is_ipv6;
+        }
+        initial_discovery = !live_discovery || endpoints_changed;
+    }
     if (idx >= 0) {
         ESP_LOGI(TAG, "Updating existing peer %s (idx=%d)", update->hostname, idx);
     } else {
@@ -415,6 +626,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 microlink_ip_to_str(ml->peers[evict_idx].vpn_ip, evict_ip);
                 ESP_LOGW(TAG, "Evicting LRU peer %s (%s) for priority peer %s",
                          ml->peers[evict_idx].hostname, evict_ip, update->hostname);
+                disco_cancel_peer_probes(evict_idx);
                 if (ml->peers[evict_idx].wg_peer_index >= 0 && ml->wg_netif) {
                     wireguardif_remove_peer((struct netif *)ml->wg_netif,
                                             ml->peers[evict_idx].wg_peer_index);
@@ -434,6 +646,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         }
     }
 
+    /* Repeated full maps are metadata refreshes, not identity replacements. */
+    if (!same_identity) disco_cancel_peer_probes(idx);
     ml_peer_t *p = &ml->peers[idx];
     p->vpn_ip = update->vpn_ip;
     memcpy(p->public_key, update->public_key, 32);
@@ -451,23 +665,24 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
     }
 
-    /* Initialize DISCO rate limiting state */
-    p->last_ping_sent_ms = 0;
-    p->last_pong_recv_ms = 0;
-    p->trust_until_ms = 0;
-    p->last_send_ms = 0;
-    p->last_upgrade_ms = 0;
-    p->has_direct_path = false;
-    p->best_ip = 0;
-    p->best_port = 0;
-    p->wg_peer_index = -1;
+    if (!same_identity) {
+        /* Initialize DISCO rate limiting state */
+        p->last_ping_sent_ms = 0;
+        p->last_pong_recv_ms = 0;
+        p->trust_until_ms = 0;
+        p->last_send_ms = 0;
+        p->last_upgrade_ms = 0;
+        p->tried_initial_handshake = false;
+        p->has_direct_path = false;
+        p->best_ip = 0;
+        p->best_port = 0;
+        p->wg_peer_index = -1;
+    }
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);
-    ESP_LOGI(TAG, "Peer added: %s (%s) idx=%d endpoints=%d derp=%d key=%02x%02x%02x%02x%02x%02x%02x%02x",
-             p->hostname, ip_str, idx, p->endpoint_count, p->derp_region,
-             p->public_key[0], p->public_key[1], p->public_key[2], p->public_key[3],
-             p->public_key[4], p->public_key[5], p->public_key[6], p->public_key[7]);
+    ESP_LOGI(TAG, "Peer added: %s (%s) idx=%d endpoints=%d derp=%d",
+             p->hostname, ip_str, idx, p->endpoint_count, p->derp_region);
 
     /* Add to wireguard-lwip */
     if (ml->wg_netif) {
@@ -517,17 +732,14 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
+            if (existing && !same_identity)
+                wg_retire_route(netif, wg_peer_idx, p->public_key);
 
             /* Verify the WG internal peer key matches what we passed */
-            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-            if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
-                struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
-                bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
-                ESP_LOGI(TAG, "WG peer added: wg_idx=%d internal_key=%02x%02x%02x%02x %s",
-                         wg_peer_idx,
-                         wp->public_key[0], wp->public_key[1],
-                         wp->public_key[2], wp->public_key[3],
-                         key_match ? "KEY_OK" : "KEY_MISMATCH!");
+            {
+                bool key_match = wg_peer_key_matches(netif, wg_peer_idx, p->public_key);
+                ESP_LOGI(TAG, "WG peer added: wg_idx=%d key consistency=%s",
+                         wg_peer_idx, key_match ? "match" : "mismatch");
             }
 
             /* DON'T initiate handshakes to all peers on add.
@@ -539,7 +751,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             ESP_LOGI(TAG, "WG peer ready (passive), waiting for peer-initiated handshake");
         } else {
             ESP_LOGW(TAG, "wireguardif_add_peer failed: %d", wg_err);
-            p->wg_peer_index = -1;
+            if (!same_identity) p->wg_peer_index = -1;
         }
     }
 
@@ -549,7 +761,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Send CallMeMaybe to trigger peer-initiated handshake (NAT traversal).
      * Skip on cellular: our endpoints are behind carrier-grade NAT and
      * unreachable — all traffic goes through DERP relay. */
-    if (!ml_at_socket_is_ready()) {
+    if (initial_discovery && !ml_at_socket_is_ready()) {
         disco_send_call_me_maybe(ml, idx);
     }
 
@@ -558,7 +770,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
      * the periodic probe (every 15s) will handle the rest.
      * Skip on cellular: direct probes fill DERP TX queue (~0.6s each on AT socket),
      * blocking time-critical WG handshake responses. */
-    if (!ml_at_socket_is_ready()) {
+    if (initial_discovery && !ml_at_socket_is_ready()) {
         static uint64_t last_burst_ms = 0;
         static int burst_count = 0;
         uint64_t add_now = ml_get_time_ms();
@@ -590,6 +802,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     int idx = find_peer_by_key(ml, update->public_key);
     if (idx < 0) return;
+
+    disco_cancel_peer_probes(idx);
 
     /* Remove from wireguard-lwip */
     if (ml->wg_netif && ml->peers[idx].wg_peer_index >= 0) {
@@ -647,6 +861,25 @@ static void process_peer_updates(microlink_t *ml) {
     }
 }
 
+static void rebuild_wg_peers(microlink_t *ml) {
+    const int count = ml->peer_count;
+    for (int index = 0; index < count; ++index) {
+        const ml_peer_t *peer = &ml->peers[index];
+        if (!peer->active) continue;
+        ml_peer_update_t update = {
+            .action = ML_PEER_ADD,
+            .vpn_ip = peer->vpn_ip,
+            .derp_region = peer->derp_region,
+            .endpoint_count = peer->endpoint_count,
+        };
+        memcpy(update.public_key, peer->public_key, sizeof(update.public_key));
+        memcpy(update.disco_key, peer->disco_key, sizeof(update.disco_key));
+        memcpy(update.hostname, peer->hostname, sizeof(update.hostname));
+        memcpy(update.endpoints, peer->endpoints, sizeof(update.endpoints));
+        add_peer(ml, &update);
+    }
+}
+
 /* ============================================================================
  * DISCO Protocol
  * ========================================================================== */
@@ -689,6 +922,7 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
         if (!pending_probes[i].active) {
             memcpy(pending_probes[i].txid, txid, DISCO_TXID_LEN);
             pending_probes[i].peer_index = peer_idx;
+            memcpy(pending_probes[i].disco_key, p->disco_key, 32);
             pending_probes[i].sent_ms = ml_get_time_ms();
             pending_probes[i].active = true;
             registered = true;
@@ -907,11 +1141,24 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
 
         int peer_idx = pending_probes[i].peer_index;
         if (peer_idx < 0 || peer_idx >= ml->peer_count) {
+            peer_path_count(&ml_peer_path_diag.probe_stale);
             pending_probes[i].active = false;
             continue;
         }
 
         ml_peer_t *p = &ml->peers[peer_idx];
+        if (!p->active ||
+            memcmp(pending_probes[i].disco_key, p->disco_key, 32) != 0) {
+            peer_path_count(&ml_peer_path_diag.probe_stale);
+            pending_probes[i].active = false;
+            continue;
+        }
+        /* Authentication proves sender identity, not ownership of this txid.
+         * A foreign sender must not consume a current peer's pending probe. */
+        if (memcmp(pending_probes[i].disco_key, sender_disco_key, 32) != 0) {
+            peer_path_count(&ml_peer_path_diag.foreign_sender);
+            continue;
+        }
         uint64_t rtt_ms = now - pending_probes[i].sent_ms;
 
         ESP_LOGI(TAG, "DISCO PONG from %s: RTT=%llu ms (via %s)",
@@ -927,69 +1174,8 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
             p->has_direct_path = true;
             p->trust_until_ms = now + ML_DISCO_TRUST_DURATION_MS;
 
-            /* Update WireGuard endpoint to direct path.
-             * Always update the stored endpoint. Only force a handshake if we
-             * already have an active WG session (peer has us in their config).
-             * For idle peers, the next incoming initiation will use this endpoint. */
             if (ml->wg_netif && p->wg_peer_index >= 0) {
-                struct netif *netif = (struct netif *)ml->wg_netif;
-                ip_addr_t ep_ip;
-                IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(pkt->src_ip));
-                wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                             &ep_ip, pkt->src_port);
-
-                /* Only call connect (forces handshake) if:
-                 * 1. Peer has an active WG session, AND
-                 * 2. The endpoint actually changed (avoid re-handshake on every heartbeat PONG) */
-                ip_addr_t cur_ip;
-                u16_t cur_port;
-                err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index,
-                                                       &cur_ip, &cur_port);
-                if (is_up == ERR_OK) {
-                    /* Check if endpoint actually changed */
-                    uint32_t cur_ip_u32 = ip4_addr_get_u32(ip_2_ip4(&cur_ip));
-                    uint32_t new_ip_u32 = htonl(pkt->src_ip);
-                    if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
-                        wireguardif_connect(netif, (u8_t)p->wg_peer_index);
-                        ESP_LOGI(TAG, "WG endpoint SWITCHED to direct: %d.%d.%d.%d:%d for %s",
-                                 (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                                 (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                                 (int)pkt->src_port, p->hostname);
-                    }
-                } else {
-                    ESP_LOGI(TAG, "WG endpoint stored (no session): %d.%d.%d.%d:%d for %s",
-                             (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                             (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                             (int)pkt->src_port, p->hostname);
-                    /* First direct path discovery — send a one-shot handshake
-                     * via direct UDP. Do NOT use wireguardif_connect() which
-                     * sets peer->active=true and causes infinite handshake
-                     * retries (every 5s) when the peer has us trimmed.
-                     * Instead, just fire a single handshake init. If the peer
-                     * has us configured, it will respond and establish session.
-                     * If not, we stop and wait for them to initiate. */
-                    if (!p->tried_initial_handshake) {
-                        p->tried_initial_handshake = true;
-                        /* Store endpoint so wireguardif_connect sends to it */
-                        wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                                     &ep_ip, pkt->src_port);
-                        /* Fire one handshake init but don't leave peer active.
-                         * wireguardif_connect sets active=true internally, so
-                         * we immediately clear it after to prevent retries. */
-                        wireguardif_connect(netif, (u8_t)p->wg_peer_index);
-                        /* Clear active to prevent infinite retry loop.
-                         * If handshake succeeds, the response handler will
-                         * establish the session regardless of active flag. */
-                        {
-                            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-                            if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
-                                dev->peers[p->wg_peer_index].active = false;
-                            }
-                        }
-                        ESP_LOGI(TAG, "WG one-shot handshake to %s (first direct path)", p->hostname);
-                    }
-                }
+                wg_promote_direct_path(ml, p, pkt->src_ip, pkt->src_port);
             }
         }
 
@@ -1018,9 +1204,8 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     /* Verify DISCO magic */
     if (memcmp(pkt->data, DISCO_MAGIC, 6) != 0) return;
 
-    ESP_LOGI(TAG, "DISCO RX: %d bytes via %s, disco_key=%02x%02x%02x%02x",
-             (int)pkt->len, pkt->via_derp ? "DERP" : "direct",
-             pkt->data[6], pkt->data[7], pkt->data[8], pkt->data[9]);
+    ESP_LOGI(TAG, "DISCO RX: %d bytes via %s", (int)pkt->len,
+             pkt->via_derp ? "DERP" : "direct");
 
     /* Extract sender's disco public key */
     const uint8_t *sender_disco_key = pkt->data + 6;
@@ -1145,11 +1330,13 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
  * ========================================================================== */
 
 static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    wireguardif_rx_count(WG_RX_WG_DEQUEUE);
     ESP_LOGI(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
              (int)pkt->len, pkt->via_derp,
              pkt->len >= 4 ? pkt->data[0] : -1,
              pkt->src_pubkey[0], pkt->src_pubkey[1], pkt->src_pubkey[2], pkt->src_pubkey[3]);
     if (!ml->wg_netif) {
+        wireguardif_rx_count(WG_RX_WG_UNAVAILABLE);
         free(pkt->data);
         return;
     }
@@ -1157,17 +1344,19 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     struct netif *netif = (struct netif *)ml->wg_netif;
     void *device = netif->state;
     if (!device) {
+        wireguardif_rx_count(WG_RX_WG_UNAVAILABLE);
         free(pkt->data);
         return;
     }
 
     /* Allocate PBUF_RAM and copy data so the pbuf OWNS its data.
      * This is required because wireguardif decrypts in-place and then
-     * calls ip_input → tcpip_input which posts to the TCPIP thread.
+     * calls netif->input (tcpip_input) which posts to the TCPIP thread.
      * With PBUF_REF the backing data would be freed before the TCPIP
      * thread processes the packet. */
     struct pbuf *p = pbuf_alloc(PBUF_RAW, pkt->len, PBUF_RAM);
     if (!p) {
+        wireguardif_rx_count(WG_RX_PBUF_FAIL);
         free(pkt->data);
         return;
     }
@@ -1304,18 +1493,10 @@ void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
 
 /* On-demand WG handshake trigger (called from TCP/UDP API when session needed).
  *
- * Dual-path strategy:
- * 1. DERP: Always send via DERP relay (reliable, works through all NATs)
- * 2. Direct: If DISCO has discovered a direct endpoint, ALSO send the
- *    handshake init directly to the peer's UDP port. This is critical
- *    because the direct path hits magicsock's receiveIPv4() handler which
- *    calls noteRecvActivity() → maybeReconfigWireguardLocked() to re-add
- *    trimmed peers to wireguard-go. The DERP path alone does NOT trigger
- *    this re-add for WG handshake packets, so idle peers silently drop
- *    DERP-only handshake inits.
- *
- * The direct handshake arrives at the peer's magicsock UDP socket, wakes
- * the lazy peer, and wireguard-go processes the init and responds. */
+ * Select one path per attempt: authenticated, unexpired DISCO direct first,
+ * otherwise DERP. Retain the discovered direct endpoint fallback without DERP.
+ * Direct traffic can also wake a lazy peer through its magicsock receive path.
+ * A recent pending initiation is retained when changing its output route. */
 esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     if (!ml || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
 
@@ -1331,26 +1512,35 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL);
     if (is_up == ERR_OK) return ESP_OK;
 
-    /* Path 1: DERP (reliable fallback) */
-    wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
-    ESP_LOGI(TAG, "WG handshake triggered (DERP) to %s", p->hostname);
-
-    /* Path 2: Direct UDP (if DISCO has a known endpoint).
-     * This wakes the peer's magicsock via receiveIPv4 → noteRecvActivity.
-     * Set connect_ip first, then call wireguardif_connect which copies
-     * connect_ip → ip and starts a second handshake to the direct endpoint. */
-    if (p->best_ip != 0 && p->best_port != 0) {
+    /* WireGuard stores one pending initiation per peer. Starting DERP and
+     * direct handshakes back-to-back replaces the first sender index before
+     * its valid response arrives. Use one path per attempt; retain existing
+     * sessions above. Prefer an authenticated, unexpired DISCO PONG path;
+     * otherwise use DERP, retaining direct fallback when no relay exists. */
+    bool trusted_direct = p->has_direct_path &&
+                          ml_get_time_ms() < p->trust_until_ms;
+    if (p->best_ip != 0 && p->best_port != 0 &&
+        (trusted_direct || !ml->derp.connected)) {
         ip_addr_t ep_ip;
         IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
         ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->best_ip));
-        wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                     &ep_ip, p->best_port);
-        wireguardif_connect(netif, (u8_t)p->wg_peer_index);
+        if (wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
+                                        &ep_ip, p->best_port) != ERR_OK) {
+            return ESP_FAIL;
+        }
+        if (wireguardif_connect(netif, (u8_t)p->wg_peer_index) != ERR_OK) {
+            return ESP_FAIL;
+        }
         ESP_LOGI(TAG, "WG handshake triggered (direct) to %s at %d.%d.%d.%d:%d",
                  p->hostname,
                  (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
                  (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
                  (int)p->best_port);
+    } else if (ml->derp.connected) {
+        if (wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index) != ERR_OK) {
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "WG handshake triggered (DERP only) to %s", p->hostname);
     }
 
     return ESP_OK;
@@ -1368,17 +1558,12 @@ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
     bool up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, &cur_ip, &cur_port) == ERR_OK;
     if (up) {
         /* Verify WG internal peer key matches our DISCO peer */
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-        if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
-            struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
-            bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
-            ESP_LOGI(TAG, "WG peer UP: %s wg_idx=%d ep=%s:%u key=%02x%02x%02x%02x %s",
+        {
+            bool key_match = wg_peer_key_matches(netif, (u8_t)p->wg_peer_index, p->public_key);
+            ESP_LOGI(TAG, "WG peer UP: %s wg_idx=%d ep=%s:%u key consistency=%s",
                      p->hostname, p->wg_peer_index,
                      ip_addr_isany(&cur_ip) ? "DERP" : ipaddr_ntoa(&cur_ip),
-                     cur_port,
-                     wp->public_key[0], wp->public_key[1],
-                     wp->public_key[2], wp->public_key[3],
-                     key_match ? "KEY_OK" : "KEY_MISMATCH!");
+                     cur_port, key_match ? "match" : "mismatch");
         }
     }
     return up;
@@ -1518,8 +1703,7 @@ void ml_wg_mgr_task(void *arg) {
 
     if (wait_bits & ML_EVT_SHUTDOWN_REQUEST) {
         ESP_LOGI(TAG, "Shutdown requested before registration, exiting");
-        vTaskDelete(NULL);
-        return;  /* Not reached */
+        goto cleanup;
     }
 
     ESP_LOGI(TAG, "Coord registered, initializing WireGuard...");
@@ -1530,6 +1714,7 @@ void ml_wg_mgr_task(void *arg) {
     } else {
         /* Update VPN IP if coord already set it */
         wg_update_vpn_ip(ml);
+        rebuild_wg_peers(ml);
         xEventGroupSetBits(ml->events, ML_EVT_WG_READY);
     }
 
@@ -1612,9 +1797,9 @@ void ml_wg_mgr_task(void *arg) {
         }
 
         /* Run WireGuard periodic processing (handshakes, keepalives, rekeys).
-         * This runs on OUR task stack (8KB) instead of the lwIP TCPIP thread (3-8KB),
-         * preventing heavy crypto (X25519, ChaCha20-Poly1305) from monopolizing
-         * the TCPIP thread and blocking all socket operations system-wide. */
+         * With core locking enabled, this runs on our task stack while holding
+         * the core; without it, owner dispatch runs on TCPIP. Both serialize
+         * WG state with netif output and can delay other core work during crypto. */
         uint64_t now = ml_get_time_ms();
         if (ml->wg_netif && now - last_wg_periodic_ms >= 400) {
             uint64_t t0 = now;
@@ -1639,18 +1824,33 @@ void ml_wg_mgr_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    /* Shutdown WireGuard interface */
-    if (ml->wg_netif) {
-        struct netif *netif = (struct netif *)ml->wg_netif;
-        wireguardif_shutdown(netif);
-        netif_set_link_down(netif);
-        netif_set_down(netif);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        netif_remove(netif);
-        free(netif);
-        ml->wg_netif = NULL;
+cleanup:
+    /* tcpip_input and raw UDP callbacks can still reference the netif. The
+     * callback owns removal and only signals this task after it is complete. */
+#ifdef CONFIG_ML_ZERO_COPY_WG
+    if (ml_zerocopy_deinit(ml) != ESP_OK) {
+        ESP_LOGE(TAG, "Zero-copy cleanup callback could not be queued; retaining resources");
+        vTaskDelete(NULL);
+        return;
     }
+#endif
+    if (!wg_cleanup_interface(ml)) {
+        ESP_LOGE(TAG, "WG cleanup callback could not be queued; retaining resources");
+        vTaskDelete(NULL);
+        return;
+    }
+    for (int index = 0; index < ml->peer_count; ++index) {
+        ml->peers[index].wg_peer_index = -1;
+        ml->peers[index].has_direct_path = false;
+        ml->peers[index].best_ip = 0;
+        ml->peers[index].best_port = 0;
+        ml->peers[index].tried_initial_handshake = false;
+    }
+    memset(pending_probes, 0, sizeof(pending_probes));
+    xEventGroupClearBits(ml->events, ML_EVT_WG_READY);
 
+    ml->wg_mgr_task = NULL;
+    xEventGroupSetBits(ml->events, ML_EVT_WG_MGR_EXITED);
     ESP_LOGI(TAG, "WG Manager task exiting");
     vTaskDelete(NULL);
 }

@@ -24,9 +24,10 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "mbedtls/ssl.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
 #include "esp_heap_caps.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "freertos/idf_additions.h"
+#endif
 
 #ifdef CONFIG_ML_ZERO_COPY_WG
 #include "lwip/udp.h"
@@ -36,6 +37,10 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32S31
+void ml_derp_stack_note_running(const void *marker);
 #endif
 
 /* ============================================================================
@@ -181,6 +186,11 @@ typedef struct {
 #define ML_EVT_SHUTDOWN_REQUEST     BIT6
 #define ML_EVT_DERP_RECONNECT       BIT7
 #define ML_EVT_DERP_CONNECT_REQ     BIT8
+#define ML_EVT_NET_IO_EXITED         BIT9
+#define ML_EVT_DERP_TX_EXITED        BIT10
+#define ML_EVT_COORD_EXITED          BIT11
+#define ML_EVT_WG_MGR_EXITED         BIT12
+#define ML_EVT_TASK_EXITED_MASK      (ML_EVT_NET_IO_EXITED | ML_EVT_DERP_TX_EXITED | ML_EVT_COORD_EXITED | ML_EVT_WG_MGR_EXITED)
 
 /* ============================================================================
  * Queue Message Types
@@ -282,6 +292,7 @@ typedef struct {
 
 typedef struct {
     char hostname[64];
+    char cert_name[96]; /* Authenticated DERPMap certificate name or sha256-raw pin */
     char ipv4[16];
     char ipv6[46];
     uint16_t stun_port;     /* 0 = default 3478 */
@@ -324,9 +335,14 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
+    uint8_t cert_pin[32];
     bool connected;
+    uint16_t connected_region;      /* DERP owner writes; 0 when disconnected.
+                                    * Actual map region, or ML_DERP_REGION for
+                                    * the built-in default-host fallback. */
+    uint8_t rx_header[5];           /* DERP I/O owner only; connection-local. */
+    uint8_t rx_header_have;
+    int64_t rx_header_first_us;     /* Valid only while rx_header_have != 0. */
     uint64_t last_recv_ms;          /* For keepalive watchdog */
 } ml_derp_conn_t;
 
@@ -350,6 +366,7 @@ struct microlink_s {
     TaskHandle_t derp_tx_task;
     TaskHandle_t coord_task;
     TaskHandle_t wg_mgr_task;
+    EventBits_t lifecycle_expected;
 
     /* Queues */
     QueueHandle_t derp_tx_queue;        /* -> derp_tx task */
@@ -367,8 +384,9 @@ struct microlink_s {
     uint8_t disco_private_key[32];      /* DISCO key */
     uint8_t disco_public_key[32];
 
-    /* DERP connection (owned exclusively by DERP I/O task after connect) */
-    /* Connection setup by coord task, then handed to DERP I/O task */
+    /* DERP connection and setup owned exclusively by DERP I/O task. */
+    /* RAM-only, outside derp lifecycle resets; atomic access only. 0 = 50. */
+    uint32_t derp_tx_retry_cap;
     ml_derp_conn_t derp;
 
     /* Sockets for net_io select() loop */
@@ -412,8 +430,17 @@ struct microlink_s {
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
 
     /* DERP map (parsed from MapResponse, owned by coord task) */
+    SemaphoreHandle_t derp_map_lock; /* Protect map publication/selection and
+                                     * priority/home region; never held for I/O. */
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
+    uint32_t derp_map_hash;
+    bool derp_map_refresh_requested;
+    uint64_t priority_peer_node_id;
+    uint8_t priority_peer_key[32];
+    uint16_t advertised_derp_region;
+    uint8_t derp_node_cursor;
+    uint16_t priority_peer_derp_region; /* Quota peer relay, set by coord MapResponse */
     uint16_t derp_home_region;      /* Our PreferredDERP region */
 
     /* Key expiry (parsed from MapResponse self-node) */
@@ -526,7 +553,7 @@ esp_err_t ml_peer_nvs_clear(void);
 #ifdef CONFIG_ML_ZERO_COPY_WG
 /* ml_zerocopy.c */
 esp_err_t ml_zerocopy_init(microlink_t *ml);
-void ml_zerocopy_deinit(microlink_t *ml);
+esp_err_t ml_zerocopy_deinit(microlink_t *ml);
 esp_err_t ml_zerocopy_send(microlink_t *ml, const uint8_t *data, size_t len,
                             uint32_t dest_ip, uint16_t dest_port);
 #endif

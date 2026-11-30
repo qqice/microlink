@@ -17,8 +17,7 @@
 #include "microlink_internal.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "mbedtls/chacha20.h"
-#include "mbedtls/chachapoly.h"
+#include "psa/crypto.h"
 #include <string.h>
 
 static const char *TAG = "ml_noise";
@@ -167,17 +166,22 @@ static int chacha20poly1305_encrypt(const uint8_t *key, uint64_t nonce,
     nonce_bytes[10] = (nonce >> 8) & 0xFF;
     nonce_bytes[11] = nonce & 0xFF;
 
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
-
-    /* ciphertext layout: encrypted_data(pt_len) + tag(16) */
-    int ret = mbedtls_chachapoly_encrypt_and_tag(&ctx,
-                pt_len, nonce_bytes, ad, ad_len,
-                plaintext, ciphertext, ciphertext + pt_len);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = 0;
+    size_t ciphertext_len = 0;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attributes, PSA_ALG_CHACHA20_POLY1305);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_CHACHA20);
+    psa_set_key_bits(&attributes, 256);
+    psa_status_t status = psa_import_key(&attributes, key, 32, &key_id);
+    psa_reset_key_attributes(&attributes);
+    if (status == PSA_SUCCESS) {
+        status = psa_aead_encrypt(key_id, PSA_ALG_CHACHA20_POLY1305,
+                                  nonce_bytes, sizeof(nonce_bytes), ad, ad_len,
+                                  plaintext, pt_len, ciphertext, pt_len + 16, &ciphertext_len);
+        psa_destroy_key(key_id);
+    }
+    return (status == PSA_SUCCESS && ciphertext_len == pt_len + 16) ? 0 : -1;
 }
 
 static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
@@ -198,19 +202,115 @@ static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
     nonce_bytes[10] = (nonce >> 8) & 0xFF;
     nonce_bytes[11] = nonce & 0xFF;
 
-    size_t payload_len = ct_len - 16;
-    const uint8_t *tag = ciphertext + payload_len;
+    const size_t payload_len = ct_len - 16;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = 0;
+    size_t plaintext_len = 0;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, PSA_ALG_CHACHA20_POLY1305);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_CHACHA20);
+    psa_set_key_bits(&attributes, 256);
+    psa_status_t status = psa_import_key(&attributes, key, 32, &key_id);
+    psa_reset_key_attributes(&attributes);
+    if (status == PSA_SUCCESS) {
+        status = psa_aead_decrypt(key_id, PSA_ALG_CHACHA20_POLY1305,
+                                  nonce_bytes, sizeof(nonce_bytes), ad, ad_len,
+                                  ciphertext, ct_len, plaintext, payload_len, &plaintext_len);
+        psa_destroy_key(key_id);
+    }
+    return (status == PSA_SUCCESS && plaintext_len == payload_len) ? 0 : -1;
+}
 
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
+esp_err_t ml_noise_selftest(void) {
+    static const uint8_t key[32] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    };
+    static const uint8_t aad[] = "Stopwatch-Micro";
+    static const uint8_t plaintext[] = "quota-test";
+    static const uint8_t expected[] = {
+        0x59, 0x33, 0x7a, 0x37, 0x2f, 0xae, 0x5e, 0x3b, 0x1f, 0x19,
+        0x23, 0xe1, 0xf7, 0x2f, 0xe0, 0x40, 0x24, 0x88, 0x57, 0x82,
+        0x5a, 0xe8, 0x96, 0x75, 0x1d, 0x3d,
+    };
+    static const uint8_t expected_empty[] = {
+        0xd1, 0x56, 0x0a, 0xae, 0x98, 0xb7, 0xc1, 0x09,
+        0xa5, 0x7a, 0xdc, 0x58, 0xbc, 0xc5, 0x56, 0xca,
+    };
+    static const uint8_t expected_msg1[] = {
+        0x00, 0x83, 0x01, 0x00, 0x60, 0x35, 0x80, 0x72, 0xd6, 0x36,
+        0x58, 0x80, 0xd1, 0xae, 0xea, 0x32, 0x9a, 0xdf, 0x91, 0x21,
+        0x38, 0x38, 0x51, 0xed, 0x21, 0xa2, 0x8e, 0x3b, 0x75, 0xe9,
+        0x65, 0xd0, 0xd2, 0xcd, 0x16, 0x62, 0x54, 0xcd, 0xc1, 0x7a,
+        0x45, 0x36, 0x3a, 0x71, 0x7b, 0xdd, 0x0d, 0xcd, 0x1b, 0xd8,
+        0xbe, 0x4a, 0xb3, 0xed, 0x4d, 0x4b, 0x10, 0x13, 0xb1, 0xd4,
+        0xb9, 0x3c, 0x4c, 0xa1, 0xaf, 0x38, 0x19, 0xe8, 0x05, 0xdc,
+        0xaf, 0xf9, 0x9c, 0x84, 0x2c, 0x41, 0x14, 0x9c, 0xd0, 0x08,
+        0x01, 0x0d, 0x65, 0x10, 0x86, 0x2a, 0x74, 0xa2, 0x66, 0x1b,
+        0x33, 0xd3, 0x42, 0xd7, 0x75, 0x47, 0x58, 0xa2, 0x75, 0xaf,
+        0xe8,
+    };
+    uint8_t ciphertext[sizeof(expected)] = {0};
+    uint8_t decrypted[sizeof(plaintext) - 1] = {0};
+    uint8_t empty_tag[sizeof(expected_empty)] = {0};
+    uint8_t local_private[32];
+    uint8_t local_public[32];
+    uint8_t ephemeral_private[32];
+    uint8_t ephemeral_public[32];
+    uint8_t msg1[sizeof(expected_msg1)] = {0};
+    size_t msg1_len = 0;
+    ml_noise_state_t state;
+    const char *stage = "aead";
+    esp_err_t result = ESP_FAIL;
 
-    int ret = mbedtls_chachapoly_auth_decrypt(&ctx,
-                payload_len, nonce_bytes, ad, ad_len,
-                tag, ciphertext, plaintext);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
+    if (psa_crypto_init() != PSA_SUCCESS ||
+        chacha20poly1305_encrypt(key, 7, aad, sizeof(aad) - 1,
+                                 plaintext, sizeof(plaintext) - 1, ciphertext) != 0 ||
+        memcmp(ciphertext, expected, sizeof(expected)) != 0 ||
+        chacha20poly1305_decrypt(key, 7, aad, sizeof(aad) - 1,
+                                 ciphertext, sizeof(ciphertext), decrypted) != 0 ||
+        memcmp(decrypted, plaintext, sizeof(decrypted)) != 0 ||
+        chacha20poly1305_encrypt(key, 7, aad, sizeof(aad) - 1,
+                                 NULL, 0, empty_tag) != 0 ||
+        memcmp(empty_tag, expected_empty, sizeof(expected_empty)) != 0) {
+        goto out;
+    }
+    stage = "tamper_tag";
+    empty_tag[sizeof(empty_tag) - 1] ^= 0x01;
+    if (chacha20poly1305_decrypt(key, 7, aad, sizeof(aad) - 1,
+                                 empty_tag, sizeof(empty_tag), NULL) == 0) {
+        goto out;
+    }
+    for (size_t index = 0; index < sizeof(local_private); ++index) {
+        local_private[index] = (uint8_t)index;
+        ephemeral_private[index] = (uint8_t)(index + 32);
+    }
+    x25519_base(local_public, local_private, 1);
+    x25519_base(ephemeral_public, ephemeral_private, 1);
+    ml_noise_init(&state, local_private, local_public, NULL);
+    memcpy(state.local_ephemeral_private, ephemeral_private, sizeof(ephemeral_private));
+    memcpy(state.local_ephemeral_public, ephemeral_public, sizeof(ephemeral_public));
+    stage = "noise_msg1";
+    if (ml_noise_write_msg1(&state, msg1, &msg1_len) != ESP_OK ||
+        msg1_len != sizeof(expected_msg1) ||
+        memcmp(msg1, expected_msg1, sizeof(expected_msg1)) != 0) {
+        goto out;
+    }
+    result = ESP_OK;
+out:
+    memset(ciphertext, 0, sizeof(ciphertext));
+    memset(decrypted, 0, sizeof(decrypted));
+    memset(empty_tag, 0, sizeof(empty_tag));
+    memset(local_private, 0, sizeof(local_private));
+    memset(local_public, 0, sizeof(local_public));
+    memset(ephemeral_private, 0, sizeof(ephemeral_private));
+    memset(ephemeral_public, 0, sizeof(ephemeral_public));
+    memset(msg1, 0, sizeof(msg1));
+    memset(&state, 0, sizeof(state));
+    if (result != ESP_OK) ESP_LOGE(TAG, "Noise self-test failed at %s", stage);
+    return result;
 }
 
 /* ============================================================================
@@ -269,6 +369,7 @@ void ml_noise_init(ml_noise_state_t *state,
  * Header: [version(2)][type(1)=0x01][length(2)=96]
  */
 esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out_len) {
+    if (state == NULL || out == NULL || out_len == NULL) return ESP_ERR_INVALID_ARG;
     size_t pos = 0;
 
     /* Header: version(2) + type(1) + payload_length(2) = 5 bytes */
@@ -292,9 +393,11 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
     memset(dh_output, 0, 32);
 
     /* s: Encrypt and send static public key (32 + 16 MAC = 48 bytes) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              state->local_static_public, 32,
-                              out + pos);
+    if (chacha20poly1305_encrypt(k, 0, state->h, 32,
+                                 state->local_static_public, 32,
+                                 out + pos) != 0) {
+        goto crypto_failure;
+    }
     noise_mix_hash(state->h, out + pos, 48);
     pos += 48;
 
@@ -304,8 +407,10 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
     memset(dh_output, 0, 32);
 
     /* Empty payload encrypted (just the 16-byte auth tag) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              NULL, 0, out + pos);
+    if (chacha20poly1305_encrypt(k, 0, state->h, 32,
+                                 NULL, 0, out + pos) != 0) {
+        goto crypto_failure;
+    }
     noise_mix_hash(state->h, out + pos, 16);
     pos += 16;
 
@@ -314,6 +419,14 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
 
     ESP_LOGI(TAG, "Noise msg1 built: %d bytes", (int)pos);
     return ESP_OK;
+
+crypto_failure:
+    memset(dh_output, 0, sizeof(dh_output));
+    memset(k, 0, sizeof(k));
+    memset(out, 0, pos);
+    *out_len = 0;
+    ESP_LOGE(TAG, "Noise msg1 encryption failed");
+    return ESP_FAIL;
 }
 
 /**

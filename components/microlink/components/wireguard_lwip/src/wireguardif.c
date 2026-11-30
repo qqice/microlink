@@ -30,7 +30,84 @@
  * Author: Daniel Hope <daniel.hope@smartalock.com>
  */
 
+#include "wireguardif_rx_stats.h"
+uint32_t wireguardif_rx_counters[WG_RX_COUNT];
+wireguardif_rx_stats_t wireguardif_rx_stats(void) {
+    wireguardif_rx_stats_t value;
+    value.derp_frame = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_FRAME], __ATOMIC_RELAXED);
+    value.derp_enqueue = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_ENQUEUE], __ATOMIC_RELAXED);
+    value.derp_drop = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_DROP], __ATOMIC_RELAXED);
+    value.wg_dequeue = __atomic_load_n(&wireguardif_rx_counters[WG_RX_WG_DEQUEUE], __ATOMIC_RELAXED);
+    value.wg_unavailable = __atomic_load_n(&wireguardif_rx_counters[WG_RX_WG_UNAVAILABLE], __ATOMIC_RELAXED);
+    value.pbuf_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_PBUF_FAIL], __ATOMIC_RELAXED);
+    value.receiver_index_miss = __atomic_load_n(&wireguardif_rx_counters[WG_RX_RECEIVER_INDEX_MISS], __ATOMIC_RELAXED);
+    value.key_reject = __atomic_load_n(&wireguardif_rx_counters[WG_RX_KEY_REJECT], __ATOMIC_RELAXED);
+    value.inner_pbuf_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INNER_PBUF_FAIL], __ATOMIC_RELAXED);
+    value.decrypt_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DECRYPT_FAIL], __ATOMIC_RELAXED);
+    value.replay_drop = __atomic_load_n(&wireguardif_rx_counters[WG_RX_REPLAY_DROP], __ATOMIC_RELAXED);
+    value.inner_reject = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INNER_REJECT], __ATOMIC_RELAXED);
+    value.inner_ok = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INNER_OK], __ATOMIC_RELAXED);
+    value.input_ok = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INPUT_OK], __ATOMIC_RELAXED);
+    value.input_error = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INPUT_ERROR], __ATOMIC_RELAXED);
+    value.tcp_synack = __atomic_load_n(&wireguardif_rx_counters[WG_RX_TCP_SYNACK], __ATOMIC_RELAXED);
+    value.owner_dispatch_drop = __atomic_load_n(&wireguardif_rx_counters[WG_RX_OWNER_DISPATCH_DROP], __ATOMIC_RELAXED);
+    value.owner_processed = __atomic_load_n(&wireguardif_rx_counters[WG_RX_OWNER_PROCESSED], __ATOMIC_RELAXED);
+    value.transport_rx = __atomic_load_n(&wireguardif_rx_counters[WG_RX_TRANSPORT_RX], __ATOMIC_RELAXED);
+    value.invalid_packet = __atomic_load_n(&wireguardif_rx_counters[WG_RX_INVALID_PACKET], __ATOMIC_RELAXED);
+    value.empty_keepalive = __atomic_load_n(&wireguardif_rx_counters[WG_RX_EMPTY_KEEPALIVE], __ATOMIC_RELAXED);
+    value.header_short_read = __atomic_load_n(&wireguardif_rx_counters[WG_RX_HEADER_SHORT_READ], __ATOMIC_RELAXED);
+    value.header_resumed = __atomic_load_n(&wireguardif_rx_counters[WG_RX_HEADER_RESUMED], __ATOMIC_RELAXED);
+    value.header_timeout = __atomic_load_n(&wireguardif_rx_counters[WG_RX_HEADER_TIMEOUT], __ATOMIC_RELAXED);
+    value.derp_read_eof = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_READ_EOF], __ATOMIC_RELAXED);
+    value.derp_tx_want = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_WANT], __ATOMIC_RELAXED);
+    value.derp_tx_retry_exhausted = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_RETRY_EXHAUSTED], __ATOMIC_RELAXED);
+    value.derp_tx_zero = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_ZERO], __ATOMIC_RELAXED);
+    value.derp_tx_fatal = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_FATAL], __ATOMIC_RELAXED);
+    value.derp_upgrade_short_error = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_UPGRADE_SHORT_ERROR], __ATOMIC_RELAXED);
+    value.derp_tx_last_stage = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_LAST_STAGE], __ATOMIC_RELAXED);
+    value.derp_tx_last_ret = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_LAST_RET], __ATOMIC_RELAXED);
+    value.derp_tx_last_ms = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_TX_LAST_MS], __ATOMIC_RELAXED);
+    value.derp_ignored_tx_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_IGNORED_TX_FAIL], __ATOMIC_RELAXED);
+    value.ctrl_noise_start = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_NOISE_START], __ATOMIC_RELAXED);
+    value.ctrl_noise_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_NOISE_FAIL], __ATOMIC_RELAXED);
+    value.ctrl_h2_ping_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_H2_PING_FAIL], __ATOMIC_RELAXED);
+    value.ctrl_map_poll_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_MAP_POLL_FAIL], __ATOMIC_RELAXED);
+    value.ctrl_watchdog = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_WATCHDOG], __ATOMIC_RELAXED);
+    value.ctrl_reconnect = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RECONNECT], __ATOMIC_RELAXED);
+    value.ctrl_reconnect_ms = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RECONNECT_MS], __ATOMIC_RELAXED);
+    value.ctrl_last_reason = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_LAST_REASON], __ATOMIC_RELAXED);
+    value.ctrl_last_ret = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_LAST_RET], __ATOMIC_RELAXED);
+    value.ctrl_last_ms = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_LAST_MS], __ATOMIC_RELAXED);
+    value.ctrl_rx_idle = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RX_IDLE], __ATOMIC_RELAXED);
+    value.ctrl_rx_partial_timeout = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RX_PARTIAL_TIMEOUT], __ATOMIC_RELAXED);
+    value.ctrl_rx_eof = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RX_EOF], __ATOMIC_RELAXED);
+    value.ctrl_rx_invalid = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RX_INVALID], __ATOMIC_RELAXED);
+    value.ctrl_rx_auth_fail = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_RX_AUTH_FAIL], __ATOMIC_RELAXED);
+    value.ctrl_upgrade_fragmented = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_UPGRADE_FRAGMENTED], __ATOMIC_RELAXED);
+    value.derp_sock_rx_calls = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_CALLS], __ATOMIC_RELAXED);
+    value.derp_sock_rx_positive_count = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_POSITIVE_COUNT], __ATOMIC_RELAXED);
+    value.derp_sock_rx_bytes = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_BYTES], __ATOMIC_RELAXED);
+    value.derp_sock_rx_timeout = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_TIMEOUT], __ATOMIC_RELAXED);
+    value.derp_sock_rx_eof = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_EOF], __ATOMIC_RELAXED);
+    value.derp_sock_rx_reset = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_RESET], __ATOMIC_RELAXED);
+    value.derp_sock_rx_fatal_other = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_FATAL_OTHER], __ATOMIC_RELAXED);
+    value.derp_sock_rx_last_ret = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_LAST_RET], __ATOMIC_RELAXED);
+    value.derp_sock_rx_last_ms = __atomic_load_n(&wireguardif_rx_counters[WG_RX_DERP_SOCK_RX_LAST_MS], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_calls = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_CALLS], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_positive_count = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_POSITIVE_COUNT], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_bytes = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_BYTES], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_timeout = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_TIMEOUT], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_eof = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_EOF], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_reset = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_RESET], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_fatal_other = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_FATAL_OTHER], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_last_ret = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_LAST_RET], __ATOMIC_RELAXED);
+    value.ctrl_sock_rx_last_ms = __atomic_load_n(&wireguardif_rx_counters[WG_RX_CTRL_SOCK_RX_LAST_MS], __ATOMIC_RELAXED);
+    return value;
+}
+
 #include "wireguardif.h"
+#include "wireguardif_owner.h"
+#include "wireguardif_diag.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -68,7 +145,21 @@ static void wireguardif_tmr(void *arg);
 // Flag to disable internal UDP socket binding (for magicsock mode)
 static bool g_disable_socket_bind = false;
 
+typedef struct {  int unused; } wireguardif_disable_socket_bind_owner_ctx;
+void wireguardif_disable_socket_bind(void);
+static void wireguardif_disable_socket_bind_owner_cb(void *arg) {
+    wireguardif_disable_socket_bind_owner_ctx *c = (wireguardif_disable_socket_bind_owner_ctx *)arg;
+    (void)c;
+    wireguardif_disable_socket_bind();
+}
 void wireguardif_disable_socket_bind(void) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_disable_socket_bind_owner_ctx c = { .unused = 0 };
+        err_t dispatch = wireguardif_owner_call(wireguardif_disable_socket_bind_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	g_disable_socket_bind = true;
 }
 
@@ -125,6 +216,43 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
 	return ((peer->last_initiation_tx == 0) || (wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)));
 }
 
+/* Borrowed pbuf, including chains: inspect fixed IPv4 and TCP headers only. */
+typedef struct { uint32_t src_port, dst_port, seq; bool syn; } wg_tx_syn_t;
+static wg_tx_syn_t wireguardif_tx_syn(const struct pbuf *q) {
+    wg_tx_syn_t value = {0};
+    uint8_t ip[20], tcp[20];
+    if (!mosaico_wg_tx_trace || !q || q->tot_len < 40 ||
+        pbuf_copy_partial(q, ip, sizeof(ip), 0) != sizeof(ip) ||
+        (ip[0] >> 4) != 4 || ip[9] != 6) return value;
+    unsigned ihl = (ip[0] & 15U) * 4U;
+    unsigned total = ((unsigned)ip[2] << 8) | ip[3];
+    if (ihl < 20 || total > q->tot_len || total < ihl + 20 ||
+        (ip[6] & 0x3FU) || ip[7] ||
+        pbuf_copy_partial(q, tcp, sizeof(tcp), ihl) != sizeof(tcp)) return value;
+    unsigned thl = (tcp[12] >> 4) * 4U;
+    if (thl < 20 || thl > total - ihl || (tcp[13] & 0x12U) != 0x02U) return value;
+    value.src_port = ((uint32_t)tcp[0] << 8) | tcp[1];
+    value.dst_port = ((uint32_t)tcp[2] << 8) | tcp[3];
+    value.seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                ((uint32_t)tcp[6] << 8) | tcp[7];
+    value.syn = true;
+    return value;
+}
+static void wireguardif_tx_syn_note(uint32_t stage, wg_tx_syn_t syn,
+    const uint8_t *header, int32_t result) {
+    if (!syn.syn) return;
+    wireguardif_tx_note(stage, header ? wireguardif_tx_le32(header + 4) : 0,
+        header ? wireguardif_tx_le32(header + 8) : 0,
+        header ? wireguardif_tx_le32(header + 12) : 0,
+        syn.src_port, syn.dst_port, syn.seq, result);
+}
+static void wireguardif_tx_pbuf_note(uint32_t stage, const struct pbuf *q, int32_t result) {
+    uint8_t header[16];
+    if (mosaico_wg_tx_trace && q &&
+        pbuf_copy_partial(q, header, sizeof(header), 0) == sizeof(header))
+        wireguardif_tx_packet_note(stage, header, sizeof(header), result);
+}
+
 static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct wireguard_peer *peer) {
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 
@@ -136,6 +264,7 @@ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct
 	// If not, use DERP relay callback if available.
 	// force_derp_output: cellular mode — always route through DERP.
 	if (ip_addr_isany(&peer->ip) || peer->port == 0 || device->force_derp_output) {
+        wireguardif_tx_pbuf_note(3, q, 0);
 		WG_DEBUG("[WG_OUT] No direct endpoint or force_derp, checking DERP\n");
 
 		if (device->derp_output_fn) {
@@ -157,6 +286,7 @@ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct
 		return ERR_RTE;
 	}
 
+    wireguardif_tx_pbuf_note(3, q, 1);
 	// In magicsock mode, use external UDP output callback
 	if (device->udp_output_fn) {
 		WG_DEBUG("[WG_OUT] Using magicsock callback\n");
@@ -217,6 +347,7 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 	uint8_t *dst;
 	uint32_t now;
 	struct wireguard_keypair *keypair = &peer->curr_keypair;
+    wg_tx_syn_t tx_syn = wireguardif_tx_syn(q);
 
 	// Note: We may not be able to use the current keypair if we haven't received data, may need to resort to using previous keypair
 	if (keypair->valid && (!keypair->initiator) && (keypair->last_rx == 0)) {
@@ -286,11 +417,13 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 
 				// Then encrypt
 				wireguard_encrypt_packet(dst, dst, padded_len, keypair);
+                wireguardif_tx_syn_note(2, tx_syn, (const uint8_t *)hdr, 0);
 
 				WG_DEBUG("[WG_TX] Sending encrypted DATA packet: %u bytes, remote_idx=%lu\n",
 				       (unsigned)pbuf->tot_len, (unsigned long)hdr->receiver);
 			
 				result = wireguardif_peer_output(netif, pbuf, peer);
+                if (result != ERR_OK) wireguardif_tx_syn_note(7, tx_syn, (const uint8_t *)hdr, 6);
 				WG_DEBUG("[WG_TX] peer_output result=%d\n", result);
 			
 
@@ -311,15 +444,18 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 
 			} else {
 				// Failed to allocate memory
+                wireguardif_tx_syn_note(7, tx_syn, NULL, 5);
 				result = ERR_MEM;
 			}
 		} else {
 			// key has expired...
+            wireguardif_tx_syn_note(7, tx_syn, NULL, 4);
 			keypair_destroy(keypair);
 			result = ERR_CONN;
 		}
 	} else {
 		// No valid keys!
+        wireguardif_tx_syn_note(7, tx_syn, NULL, 3);
 		result = ERR_CONN;
 	}
 	return result;
@@ -327,7 +463,21 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 
 // This is used as the output function for the Wireguard netif
 // The ipaddr here is the one inside the VPN which we use to lookup the correct peer/endpoint
+typedef struct { struct netif *netif; struct pbuf *q; const ip4_addr_t *ipaddr; err_t result; } wireguardif_output_owner_ctx;
+static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr);
+static void wireguardif_output_owner_cb(void *arg) {
+    wireguardif_output_owner_ctx *c = (wireguardif_output_owner_ctx *)arg;
+    c->result = wireguardif_output(c->netif, c->q, c->ipaddr);
+}
 static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_output_owner_ctx c = { .netif = netif, .q = q, .ipaddr = ipaddr, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_output_owner_cb, &c);
+        if (dispatch != ERR_OK) wireguardif_tx_syn_note(7, wireguardif_tx_syn(q), NULL, 1);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
+    wireguardif_tx_syn_note(1, wireguardif_tx_syn(q), NULL, 0);
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	// Send to peer that matches dest IP
 	// Convert ip4_addr_t to ip_addr_t for lookup
@@ -344,6 +494,7 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
 	
 		return wireguardif_output_to_peer(netif, q, ipaddr, peer);
 	} else {
+		wireguardif_tx_syn_note(7, wireguardif_tx_syn(q), NULL, 2);
 		WG_DEBUG("[WG_OUTPUT] NO PEER FOUND for %s! Dumping all peers:\n", ipaddr_ntoa(&addr));
 		for (int i = 0; i < WIREGUARD_MAX_PEERS; i++) {
 			struct wireguard_peer *p = &device->peers[i];
@@ -461,6 +612,7 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 				// Decrypt the packet
 				memset(pbuf->payload, 0, pbuf->tot_len);
 				bool decrypt_ok = wireguard_decrypt_packet(pbuf->payload, src, src_len, nonce, keypair);
+				if (!decrypt_ok) wireguardif_rx_count(WG_RX_DECRYPT_FAIL);
 				WG_DEBUG("[WG_DECRYPT] result=%d, src_len=%u, nonce=%llu\n",
 				       decrypt_ok, (unsigned)src_len, (unsigned long long)nonce);
 				if (decrypt_ok) {
@@ -539,21 +691,32 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 								if (dest_ok) {
 									// Send packet to be processed by LWIP
 									WG_DEBUG("[WG_RX_IP] Passing %u bytes to IP layer\n", (unsigned)pbuf->tot_len);
-									ip_input(pbuf, device->netif);
-									// pbuf is owned by IP layer now
-									pbuf = NULL;
+									wireguardif_rx_count(WG_RX_INNER_OK);
+									if (wireguardif_rx_is_synack(pbuf->payload, pbuf->len))
+										wireguardif_rx_count(WG_RX_TCP_SYNACK);
+									// Honor the caller's input context; only success transfers ownership.
+									if (device->netif->input && device->netif->input(pbuf, device->netif) == ERR_OK) {
+										pbuf = NULL;
+										wireguardif_rx_count(WG_RX_INPUT_OK);
+									} else {
+										wireguardif_rx_count(WG_RX_INPUT_ERROR);
+									}
 								} else {
+									wireguardif_rx_count(WG_RX_INNER_REJECT);
 									WG_DEBUG("[WG_RX_IP] DROPPED: dest_ok=false\n");
 								}
 							} else {
+								wireguardif_rx_count(WG_RX_INNER_REJECT);
 								// IP header is corrupt or lied about packet size
 								WG_DEBUG("[WG_RX_IP] DROPPED: header_len=%u > tot_len=%u\n",
 								       (unsigned)header_len, (unsigned)pbuf->tot_len);
 							}
 						} else {
+							wireguardif_rx_count(WG_RX_REPLAY_DROP);
 							// This is a duplicate packet / replayed / too far out of order
 						}
 					} else {
+						wireguardif_rx_count(WG_RX_EMPTY_KEEPALIVE);
 						// This was a keep-alive packet
 					}
 				}
@@ -561,6 +724,8 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 				if (pbuf) {
 					pbuf_free(pbuf);
 				}
+			} else {
+				wireguardif_rx_count(WG_RX_INNER_PBUF_FAIL);
 			}
 
 
@@ -568,10 +733,12 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 			//After Reject-After-Messages transport data messages or after the current secure session is Reject- After-Time seconds old,
 			// whichever comes first, WireGuard will refuse to send or receive any more transport data messages using the current secure session,
 			// until a new secure session is created through the 1-RTT handshake
+			wireguardif_rx_count(WG_RX_KEY_REJECT);
 			keypair_destroy(keypair);
 		}
 
 	} else {
+		wireguardif_rx_count(WG_RX_RECEIVER_INDEX_MISS);
 		// Could not locate valid keypair for remote index
 	}
 }
@@ -739,9 +906,25 @@ static bool wireguardif_check_response_message(struct wireguard_device *device, 
 }
 
 
+typedef struct { void *arg; struct udp_pcb *pcb; struct pbuf *p; const ip_addr_t *addr; u16_t port; int unused; } wireguardif_network_rx_owner_ctx;
+void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port);
+static void wireguardif_network_rx_owner_cb(void *arg) {
+    wireguardif_network_rx_owner_ctx *c = (wireguardif_network_rx_owner_ctx *)arg;
+    wireguardif_network_rx(c->arg, c->pcb, c->p, c->addr, c->port);
+}
 void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_network_rx_owner_ctx c = { .arg = arg, .pcb = pcb, .p = p, .addr = addr, .port = port };
+        err_t dispatch = wireguardif_owner_call(wireguardif_network_rx_owner_cb, &c);
+        if (dispatch != ERR_OK) wireguardif_rx_count(WG_RX_OWNER_DISPATCH_DROP);
+        if (dispatch != ERR_OK) pbuf_free(p); /* RX consumes p on every path. */
+        return;
+    }
+
 	LWIP_ASSERT("wireguardif_network_rx: invalid arg", arg != NULL);
 	LWIP_ASSERT("wireguardif_network_rx: invalid pbuf", p != NULL);
+    // Count only the owner parse invocation, never the dispatch wrapper.
+    wireguardif_rx_count(WG_RX_OWNER_PROCESSED);
 	// We have received a packet from the base_netif to our UDP port - process this as a possible Wireguard packet
 	struct wireguard_device *device = (struct wireguard_device *)arg;
 	struct wireguard_peer *peer;
@@ -755,8 +938,8 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 
 	uint8_t type = wireguard_get_message_type(data, len);
 
-	// Always log incoming WG packets (critical for debugging handshake issues)
-	printf("[WG_RX] type=%d (%s) len=%u from %s:%u\n",
+	// Packet tracing is opt-in; bulk history transfers must not flood USB.
+	WG_DEBUG("[WG_RX] type=%d (%s) len=%u from %s:%u\n",
 		type,
 		type == 1 ? "INIT" : type == 2 ? "RESP" : type == 3 ? "COOKIE" : type == 4 ? "DATA" : "?",
 		(unsigned)len,
@@ -821,7 +1004,10 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 				if (peer) {
 					printf("[WG_RX] Peer found for handshake, processing response\n");
 					// Process the handshake response
-					wireguardif_process_response_message(device, peer, msg_response, addr, port);
+                    static unsigned response_before, response_after;
+                    wireguardif_diag("response_before", device, &response_before);
+                    wireguardif_process_response_message(device, peer, msg_response, addr, port);
+                    wireguardif_diag("response_after", device, &response_after);
 				} else {
 					printf("[WG_RX] ERROR: No peer found for receiver_idx=%lu\n", (unsigned long)msg_response->receiver);
 				}
@@ -844,20 +1030,28 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 			break;
 
 		case MESSAGE_TRANSPORT_DATA:
+            // get_message_type already checked reserved bytes and minimum header+tag length.
+            wireguardif_rx_count(WG_RX_TRANSPORT_RX);
 			msg_data = (struct message_transport_data *)data;
 			peer = peer_lookup_by_receiver(device, msg_data->receiver);
 			if (peer) {
 				// header is 16 bytes long so take that off the length
 				wireguardif_process_data_message(device, peer, msg_data, len - 16, addr, port);
+			} else {
+				wireguardif_rx_count(WG_RX_RECEIVER_INDEX_MISS);
 			}
 			break;
 
 		default:
+            wireguardif_rx_count(WG_RX_INVALID_PACKET);
 			// Unknown or bad packet header
 			break;
 	}
-	// Release data!
-	pbuf_free(p);
+    // Sample before the final RX release; transport RX can already transfer p.
+    static unsigned rx_free_samples;
+    wireguardif_diag("rx_before_free", p, &rx_free_samples);
+    // Release data!
+    pbuf_free(p);
 }
 
 static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_peer *peer) {
@@ -910,7 +1104,19 @@ static err_t wireguardif_lookup_peer(struct netif *netif, u8_t peer_index, struc
 	return result;
 }
 
+typedef struct { struct netif *netif; u8_t peer_index; err_t result; } wireguardif_connect_owner_ctx;
+err_t wireguardif_connect(struct netif *netif, u8_t peer_index);
+static void wireguardif_connect_owner_cb(void *arg) {
+    wireguardif_connect_owner_ctx *c = (wireguardif_connect_owner_ctx *)arg;
+    c->result = wireguardif_connect(c->netif, c->peer_index);
+}
 err_t wireguardif_connect(struct netif *netif, u8_t peer_index) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_connect_owner_ctx c = { .netif = netif, .peer_index = peer_index, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_connect_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
@@ -920,6 +1126,12 @@ err_t wireguardif_connect(struct netif *netif, u8_t peer_index) {
 			peer->active = true;
 			peer->ip = peer->connect_ip;
 			peer->port = peer->connect_port;
+            /* Promote the route without replacing a recent initiation/index.
+             * As with DERP, its authenticated response may still be in flight. */
+            if (peer->handshake.valid && peer->handshake.initiator &&
+                !wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)) {
+                return ERR_OK;
+            }
 			// Force immediate handshake to the new endpoint
 			peer->send_handshake = true;
 			peer->last_initiation_tx = 0;
@@ -932,7 +1144,19 @@ err_t wireguardif_connect(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
+typedef struct { struct netif *netif; u8_t peer_index; err_t result; } wireguardif_disconnect_owner_ctx;
+err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index);
+static void wireguardif_disconnect_owner_cb(void *arg) {
+    wireguardif_disconnect_owner_ctx *c = (wireguardif_disconnect_owner_ctx *)arg;
+    c->result = wireguardif_disconnect(c->netif, c->peer_index);
+}
 err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_disconnect_owner_ctx c = { .netif = netif, .peer_index = peer_index, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_disconnect_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
@@ -947,11 +1171,36 @@ err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
+/* Match output_to_peer's TX admission without modifying keys or peer state.
+ * An unconfirmed responder current key may select previous; an invalid current
+ * key does not. "valid" alone is not enough to send transport data. */
+static bool wireguardif_peer_can_tx(const struct wireguard_peer *peer) {
+    const struct wireguard_keypair *keypair = &peer->curr_keypair;
+    if (keypair->valid && !keypair->initiator && keypair->last_rx == 0) {
+        keypair = &peer->prev_keypair;
+    }
+    return keypair->valid && (keypair->initiator || keypair->last_rx != 0) &&
+           !wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) &&
+           keypair->sending_counter < REJECT_AFTER_MESSAGES;
+}
+
+typedef struct { struct netif *netif; u8_t peer_index; ip_addr_t *current_ip; u16_t *current_port; err_t result; } wireguardif_peer_is_up_owner_ctx;
+err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port);
+static void wireguardif_peer_is_up_owner_cb(void *arg) {
+    wireguardif_peer_is_up_owner_ctx *c = (wireguardif_peer_is_up_owner_ctx *)arg;
+    c->result = wireguardif_peer_is_up(c->netif, c->peer_index, c->current_ip, c->current_port);
+}
 err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_peer_is_up_owner_ctx c = { .netif = netif, .peer_index = peer_index, .current_ip = current_ip, .current_port = current_port, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_peer_is_up_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
-		if ((peer->curr_keypair.valid) || (peer->prev_keypair.valid)) {
+		if (wireguardif_peer_can_tx(peer)) {
 			result = ERR_OK;
 		} else {
 			result = ERR_CONN;
@@ -966,7 +1215,19 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 	return result;
 }
 
+typedef struct { struct netif *netif; u8_t peer_index; err_t result; } wireguardif_remove_peer_owner_ctx;
+err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index);
+static void wireguardif_remove_peer_owner_cb(void *arg) {
+    wireguardif_remove_peer_owner_ctx *c = (wireguardif_remove_peer_owner_ctx *)arg;
+    c->result = wireguardif_remove_peer(c->netif, c->peer_index);
+}
 err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_remove_peer_owner_ctx c = { .netif = netif, .peer_index = peer_index, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_remove_peer_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
@@ -977,7 +1238,20 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
+typedef struct { struct netif *netif; int unused; } wireguardif_shutdown_owner_ctx;
+void wireguardif_shutdown(struct netif *netif);
+static void wireguardif_shutdown_owner_cb(void *arg) {
+    wireguardif_shutdown_owner_ctx *c = (wireguardif_shutdown_owner_ctx *)arg;
+    wireguardif_shutdown(c->netif);
+}
 void wireguardif_shutdown(struct netif *netif) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_shutdown_owner_ctx c = { .netif = netif };
+        err_t dispatch = wireguardif_owner_call(wireguardif_shutdown_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	if (!netif || !netif->state) {
 		return;
 	}
@@ -988,7 +1262,19 @@ void wireguardif_shutdown(struct netif *netif) {
 	sys_untimeout(wireguardif_tmr, device);
 }
 
+typedef struct { struct netif *netif; u8_t peer_index; const ip_addr_t *ip; u16_t port; err_t result; } wireguardif_update_endpoint_owner_ctx;
+err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
+static void wireguardif_update_endpoint_owner_cb(void *arg) {
+    wireguardif_update_endpoint_owner_ctx *c = (wireguardif_update_endpoint_owner_ctx *)arg;
+    c->result = wireguardif_update_endpoint(c->netif, c->peer_index, c->ip, c->port);
+}
 err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_update_endpoint_owner_ctx c = { .netif = netif, .peer_index = peer_index, .ip = ip, .port = port, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_update_endpoint_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
@@ -1000,7 +1286,19 @@ err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip
 }
 
 
+typedef struct { struct netif *netif; struct wireguardif_peer *p; u8_t *peer_index; err_t result; } wireguardif_add_peer_owner_ctx;
+err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t *peer_index);
+static void wireguardif_add_peer_owner_cb(void *arg) {
+    wireguardif_add_peer_owner_ctx *c = (wireguardif_add_peer_owner_ctx *)arg;
+    c->result = wireguardif_add_peer(c->netif, c->p, c->peer_index);
+}
 err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t *peer_index) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_add_peer_owner_ctx c = { .netif = netif, .p = p, .peer_index = peer_index, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_add_peer_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	LWIP_ASSERT("netif != NULL", (netif != NULL));
 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
 	LWIP_ASSERT("p != NULL", (p != NULL));
@@ -1159,7 +1457,20 @@ static void wireguardif_tmr(void *arg) {
 	}
 }
 
+typedef struct { struct netif *netif; int unused; } wireguardif_periodic_owner_ctx;
+void wireguardif_periodic(struct netif *netif);
+static void wireguardif_periodic_owner_cb(void *arg) {
+    wireguardif_periodic_owner_ctx *c = (wireguardif_periodic_owner_ctx *)arg;
+    wireguardif_periodic(c->netif);
+}
 void wireguardif_periodic(struct netif *netif) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_periodic_owner_ctx c = { .netif = netif };
+        err_t dispatch = wireguardif_owner_call(wireguardif_periodic_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	if (!netif || !netif->state) {
 		return;
 	}
@@ -1209,7 +1520,19 @@ void wireguardif_periodic(struct netif *netif) {
 	}
 }
 
+typedef struct { struct netif *netif; err_t result; } wireguardif_init_owner_ctx;
+err_t wireguardif_init(struct netif *netif);
+static void wireguardif_init_owner_cb(void *arg) {
+    wireguardif_init_owner_ctx *c = (wireguardif_init_owner_ctx *)arg;
+    c->result = wireguardif_init(c->netif);
+}
 err_t wireguardif_init(struct netif *netif) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_init_owner_ctx c = { .netif = netif, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_init_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	err_t result;
 	struct wireguardif_init_data *init_data;
 	struct wireguard_device *device;
@@ -1355,7 +1678,20 @@ void wireguardif_peer_init(struct wireguardif_peer *peer) {
 	peer->preshared_key = NULL;
 }
 
+typedef struct { struct netif *netif; wireguard_derp_output_fn fn; void *ctx; int unused; } wireguardif_set_derp_output_owner_ctx;
+void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx);
+static void wireguardif_set_derp_output_owner_cb(void *arg) {
+    wireguardif_set_derp_output_owner_ctx *c = (wireguardif_set_derp_output_owner_ctx *)arg;
+    wireguardif_set_derp_output(c->netif, c->fn, c->ctx);
+}
 void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn fn, void *ctx) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_set_derp_output_owner_ctx c = { .netif = netif, .fn = fn, .ctx = ctx };
+        err_t dispatch = wireguardif_owner_call(wireguardif_set_derp_output_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	LWIP_ASSERT("netif != NULL", (netif != NULL));
 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
@@ -1365,7 +1701,20 @@ void wireguardif_set_derp_output(struct netif *netif, wireguard_derp_output_fn f
 	}
 }
 
+typedef struct { struct netif *netif; wireguard_udp_output_fn fn; void *ctx; int unused; } wireguardif_set_udp_output_owner_ctx;
+void wireguardif_set_udp_output(struct netif *netif, wireguard_udp_output_fn fn, void *ctx);
+static void wireguardif_set_udp_output_owner_cb(void *arg) {
+    wireguardif_set_udp_output_owner_ctx *c = (wireguardif_set_udp_output_owner_ctx *)arg;
+    wireguardif_set_udp_output(c->netif, c->fn, c->ctx);
+}
 void wireguardif_set_udp_output(struct netif *netif, wireguard_udp_output_fn fn, void *ctx) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_set_udp_output_owner_ctx c = { .netif = netif, .fn = fn, .ctx = ctx };
+        err_t dispatch = wireguardif_owner_call(wireguardif_set_udp_output_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	LWIP_ASSERT("netif != NULL", (netif != NULL));
 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
@@ -1376,7 +1725,20 @@ void wireguardif_set_udp_output(struct netif *netif, wireguard_udp_output_fn fn,
 	}
 }
 
+typedef struct { struct netif *netif; bool force; int unused; } wireguardif_force_derp_output_owner_ctx;
+void wireguardif_force_derp_output(struct netif *netif, bool force);
+static void wireguardif_force_derp_output_owner_cb(void *arg) {
+    wireguardif_force_derp_output_owner_ctx *c = (wireguardif_force_derp_output_owner_ctx *)arg;
+    wireguardif_force_derp_output(c->netif, c->force);
+}
 void wireguardif_force_derp_output(struct netif *netif, bool force) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_force_derp_output_owner_ctx c = { .netif = netif, .force = force };
+        err_t dispatch = wireguardif_owner_call(wireguardif_force_derp_output_owner_cb, &c);
+        (void)dispatch; /* No mutation if dispatch allocation fails. */
+        return;
+    }
+
 	LWIP_ASSERT("netif != NULL", (netif != NULL));
 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
@@ -1386,18 +1748,36 @@ void wireguardif_force_derp_output(struct netif *netif, bool force) {
 	}
 }
 
+typedef struct { struct netif *netif; u8_t peer_index; err_t result; } wireguardif_connect_derp_owner_ctx;
+err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index);
+static void wireguardif_connect_derp_owner_cb(void *arg) {
+    wireguardif_connect_derp_owner_ctx *c = (wireguardif_connect_derp_owner_ctx *)arg;
+    c->result = wireguardif_connect_derp(c->netif, c->peer_index);
+}
 err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_connect_derp_owner_ctx c = { .netif = netif, .peer_index = peer_index, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_connect_derp_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
-		// Mark peer as active so timer will initiate handshakes
-		peer->active = true;
-		// Force immediate handshake by setting send_handshake flag
-		peer->send_handshake = true;
 		// CRITICAL: Clear endpoint IP/port to force DERP relay output!
 		// Without this, wireguardif_peer_output() will try UDP to old endpoint
 		ip_addr_set_any(false, &peer->ip);
 		peer->port = 0;
+        /* Demote the endpoint even with an in-flight initiation, but keep
+         * that initiation and its receiver index intact while callers wait. */
+        if (peer->handshake.valid && peer->handshake.initiator &&
+            !wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)) {
+            return ERR_OK;
+        }
+		// Mark peer as active so timer will initiate handshakes
+		peer->active = true;
+		// Force immediate handshake by setting send_handshake flag
+		peer->send_handshake = true;
 		// Force immediate handshake - clear last_initiation_tx to bypass REKEY_TIMEOUT
 		// This is safe because DISCO has confirmed the path works
 		peer->last_initiation_tx = 0;
@@ -1408,8 +1788,21 @@ err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
+typedef struct { struct netif *netif; uint32_t src_ip; uint16_t src_port; const uint8_t *data; size_t len; err_t result; } wireguardif_inject_packet_owner_ctx;
+err_t wireguardif_inject_packet(struct netif *netif, uint32_t src_ip, uint16_t src_port,
+                                 const uint8_t *data, size_t len);
+static void wireguardif_inject_packet_owner_cb(void *arg) {
+    wireguardif_inject_packet_owner_ctx *c = (wireguardif_inject_packet_owner_ctx *)arg;
+    c->result = wireguardif_inject_packet(c->netif, c->src_ip, c->src_port, c->data, c->len);
+}
 err_t wireguardif_inject_packet(struct netif *netif, uint32_t src_ip, uint16_t src_port,
                                  const uint8_t *data, size_t len) {
+    if (!wireguardif_owner_current()) {
+        wireguardif_inject_packet_owner_ctx c = { .netif = netif, .src_ip = src_ip, .src_port = src_port, .data = data, .len = len, .result = ERR_IF };
+        err_t dispatch = wireguardif_owner_call(wireguardif_inject_packet_owner_cb, &c);
+        return dispatch == ERR_OK ? c.result : dispatch;
+    }
+
 	if (!netif || !netif->state || !data || len == 0) {
 		return ERR_ARG;
 	}
