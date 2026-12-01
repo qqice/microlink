@@ -832,6 +832,16 @@ static bool merge_endpoints(ml_peer_t *p, const ml_peer_update_t *update) {
     return changed;
 }
 
+/* The WG manager owns peers and probes: retire them before replacing the
+ * DISCO identity or freeing the peer slot. No per-probe key copy is needed. */
+static void disco_cancel_peer_probes(int idx) {
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (pending_probes[i].active && pending_probes[i].peer_index == idx) {
+            pending_probes[i].active = false;
+        }
+    }
+}
+
 static void remove_peer_idx(microlink_t *ml, int idx);
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
@@ -858,6 +868,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             if (update->node_id) e->node_id = update->node_id;
             if (update->netmap_gen) e->netmap_gen = update->netmap_gen;
             if (update->disco_valid && memcmp(e->disco_key, update->disco_key, 32) != 0) {
+                disco_cancel_peer_probes(idx);
                 memcpy(e->disco_key, update->disco_key, 32);
                 e->has_direct_path = false;     /* new disco key: revalidate path */
                 e->trust_until_ms = 0;
@@ -892,6 +903,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)e->wg_peer_index);
         }
         e->wg_peer_index = -1;
+        disco_cancel_peer_probes(idx);
     } else {
         /* Same NodeID under a different node key: the node re-registered or
          * renewed its key and the control plane sent the full record (Peers
@@ -1161,13 +1173,7 @@ static void remove_peer_idx(microlink_t *ml, int idx) {
     p->wg_peer_index = -1;
     ml_peer_nvs_remove(p->public_key);
 
-    /* Pending probes keep a peer index; don't let a late pong for this peer
-     * update whichever peer reuses the slot. */
-    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
-        if (pending_probes[i].active && pending_probes[i].peer_index == idx) {
-            pending_probes[i].active = false;
-        }
-    }
+    disco_cancel_peer_probes(idx);
 
     char ip_str[16];
     microlink_ip_to_str(p->vpn_ip, ip_str);
@@ -1232,6 +1238,7 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 
     if (update->disco_valid && memcmp(p->disco_key, update->disco_key, 32) != 0) {
+        disco_cancel_peer_probes(idx);
         memcpy(p->disco_key, update->disco_key, 32);
         p->has_direct_path = false;
         p->trust_until_ms = 0;
@@ -1870,7 +1877,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         ml_peer_t *p = &ml->peers[peer_idx];
         uint64_t rtt_ms = now - pending_probes[i].sent_ms;
 
-        /* The PONG must be boxed by the disco key of the peer we pinged. */
+        /* A key change retires the probe, so this is still the key we pinged. */
         if (memcmp(sender_disco_key, p->disco_key, 32) != 0) {
             ESP_LOGW(TAG, "DISCO PONG txid match but wrong disco key for %s, ignoring", p->hostname);
             continue;
