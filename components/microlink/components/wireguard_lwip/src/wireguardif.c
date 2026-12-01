@@ -224,7 +224,8 @@ static void wg_peer_dest_snapshot(struct wireguard_peer *peer, struct wg_peer_de
 }
 
 static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
-	return ((peer->last_initiation_tx == 0) || (wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)));
+	return (peer->last_initiation_tx == 0 && peer->handshake_attempts == 0) ||
+		wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT);
 }
 
 // Sends q to dest (direct UDP, or DERP when dest has no address). Must be
@@ -1025,7 +1026,9 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	pbuf_free(p);
 }
 
-static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_peer *peer) {
+static bool should_send_initiation(struct wireguard_peer *peer);
+
+static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_peer *peer, bool requested) {
 	if (!netif || !netif->state) {
 		return ERR_ARG;
 	}
@@ -1035,9 +1038,32 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 	struct message_handshake_initiation msg;
 	struct wg_peer_dest dest;
 
-	// Handshake state (and the X25519 work) under the handshake lock; the
-	// packet goes out after unlocking.
+	// Recheck timer/request eligibility under the handshake lock so the
+	// decision and creation cannot race another sender or a response.
 	wg_hs_lock();
+	wg_state_lock();
+	bool initiate = false;
+	if (peer->valid) {
+		if (requested && !wg_peer_can_send(peer)) {
+			if (!peer->active) {
+				peer->active = true;
+				peer->handshake_attempts = 0;
+			}
+			initiate = peer->handshake_attempts < MAX_TIMER_HANDSHAKES &&
+				wireguardif_can_send_initiation(peer);
+		} else if (!requested) {
+			initiate = should_send_initiation(peer);
+		}
+		if (initiate) {
+			wg_peer_dest_get(peer, &dest);
+		}
+	}
+	wg_state_unlock();
+	if (!initiate) {
+		wg_hs_unlock();
+		return ERR_OK;
+	}
+
 	bool created = wireguard_create_handshake_initiation(device, peer, &msg);
 	if (created) {
 		// Handshake-control fields (send_handshake, last_initiation_tx,
@@ -1057,7 +1083,6 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 		return ERR_ARG;
 	}
 
-	wg_peer_dest_snapshot(peer, &dest);
 	WG_DEBUG("[WG_TX] Starting handshake to %s:%u",
 		ip_addr_isany(&dest.ip) ? "DERP" : ipaddr_ntoa(&dest.ip), dest.port);
 
@@ -1104,24 +1129,11 @@ err_t wireguardif_connect(struct netif *netif, u8_t peer_index) {
 		wg_state_lock();
 		bool have_endpoint = !ip_addr_isany(&peer->connect_ip) && (peer->connect_port > 0);
 		if (have_endpoint) {
-			// Set the flag that we want to try connecting
-			peer->active = true;
 			peer->ip = peer->connect_ip;
 			peer->port = peer->connect_port;
-			// Force immediate handshake to the new endpoint
-			peer->send_handshake = true;
-			peer->last_initiation_tx = 0;
-			// A fresh connect request starts a new give-up cycle - see
-			// MAX_TIMER_HANDSHAKES in should_send_initiation().
-			peer->handshake_attempts = 0;
 		}
 		wg_state_unlock();
-		if (have_endpoint) {
-			wireguard_start_handshake(netif, peer);
-			result = ERR_OK;
-		} else {
-			result = ERR_ARG;
-		}
+		result = have_endpoint ? wireguard_start_handshake(netif, peer, true) : ERR_ARG;
 	}
 	return result;
 }
@@ -1403,7 +1415,8 @@ static bool wireguardif_service_peer(struct wireguard_device *device, struct wir
 			       ip_str, peer->port, connect_str, peer->connect_port,
 			       peer->active, peer->send_handshake);
 		}
-		wireguard_start_handshake(device->netif, peer);
+		// The sender logs any output or creation error; the timer retries.
+		wireguard_start_handshake(device->netif, peer, false);
 	}
 
 	wg_state_lock();
@@ -1680,29 +1693,11 @@ err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index) {
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
 		wg_state_lock();
-		// Mark peer as active so timer will initiate handshakes
-		peer->active = true;
-		// Force immediate handshake by setting send_handshake flag
-		peer->send_handshake = true;
-		// CRITICAL: Clear endpoint IP/port to force DERP relay output!
-		// Without this, wireguardif_dest_output() will try UDP to old endpoint
+		// Route future packets via DERP without replacing an in-flight initiation.
 		ip_addr_set_any(false, &peer->ip);
 		peer->port = 0;
-		// Force immediate handshake - clear last_initiation_tx to bypass REKEY_TIMEOUT
-		// This is safe because DISCO has confirmed the path works
-		peer->last_initiation_tx = 0;
-		// A fresh connect-via-DERP request starts a new give-up cycle -
-		// see MAX_TIMER_HANDSHAKES in should_send_initiation(). Without
-		// this, a peer that never actually responds (e.g. has trimmed us,
-		// or the DERP path itself is bad) gets a handshake retried every
-		// REKEY_TIMEOUT (5s) forever - nothing else in this function or
-		// its caller (wireguardif_periodic()'s own timer loop) ever
-		// clears peer->active if the session never establishes.
-		peer->handshake_attempts = 0;
 		wg_state_unlock();
-		// Now start handshake immediately
-		wireguard_start_handshake(netif, peer);
-		result = ERR_OK;
+		result = wireguard_start_handshake(netif, peer, true);
 	}
 	return result;
 }

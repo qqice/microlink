@@ -1720,7 +1720,7 @@ static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched
                    cur_port == p->best_port;
 
     err_t err;
-    if (up && !on_path) {
+    if (!on_path) {
         /* Always transmit to the DISCO-verified best path, like magicsock
          * sending to bestAddr whatever address the peer's packets arrive
          * from. update_peer_addr() roams peer->ip to the source of each
@@ -1742,8 +1742,7 @@ static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched
                      (int)p->best_port, p->hostname);
         }
     } else {
-        /* Session up on the best path already, or no session: keep
-         * connect_ip on the best path. */
+        /* Already on the best path: keep connect_ip in sync. */
         err = wireguardif_update_endpoint(netif, wg_idx, &ep_ip, p->best_port);
     }
     if (err != ERR_OK) {
@@ -1765,35 +1764,16 @@ static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched
              (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
              (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
              (int)p->best_port, p->hostname);
-    /* This used to fire exactly one handshake init via a
-     * one-shot wireguardif_connect()-then-immediately-
-     * clear-active workaround, specifically to dodge
-     * wireguard_lwip retrying every 5s forever if the peer
-     * had us trimmed. That workaround had its own bug: if
-     * this single handshake-init packet was lost, the peer
-     * stayed stranded on DERP forever - the one-shot latch
-     * never reset and this branch never ran again for that
-     * peer, even on a later PONG re-offering the same
-     * direct path. Since wireguard_lwip itself now gives up
-     * after MAX_TIMER_HANDSHAKES attempts (~REKEY_ATTEMPT_TIME
-     * seconds, see wireguard.h), a plain wireguardif_connect()
-     * gets real, bounded retries instead of exactly one
-     * unretried shot. */
-    /* Without a gate this runs on EVERY direct
-     * pong (heartbeat = 3 s) while there is no session, and
-     * wireguardif_connect() resets handshake_attempts, so the
-     * new MAX_TIMER_HANDSHAKES cap never fires: a peer that
-     * answers DISCO but not WG gets an initiation every ~3 s
-     * forever. Only kick when wireguard_lwip isn't already
-     * retrying, and at most once per REKEY_ATTEMPT_TIME. */
-    struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-    bool retrying = dev && p->wg_peer_index < WIREGUARD_MAX_PEERS &&
-                    dev->peers[p->wg_peer_index].active;
-    if (!retrying && (p->last_hs_kick_ms == 0 ||
-                      now - p->last_hs_kick_ms >= (uint64_t)REKEY_ATTEMPT_TIME * 1000)) {
+    /* Move retries to the verified endpoint without resetting their timer
+     * or budget. After a give-up, at most one PONG per attempt window can
+     * ask WireGuard to wake the idle peer again. */
+    if (p->last_hs_kick_ms == 0 ||
+        now - p->last_hs_kick_ms >= (uint64_t)REKEY_ATTEMPT_TIME * 1000) {
         p->last_hs_kick_ms = now;
-        wireguardif_connect(netif, wg_idx);
-        ESP_LOGI(TAG, "WG handshake initiated to %s (direct path discovered)", p->hostname);
+        err = wireguardif_connect(netif, wg_idx);
+        if (err != ERR_OK) {
+            ESP_LOGW(TAG, "WG direct handshake request for %s failed (%d)", p->hostname, err);
+        }
     }
 }
 
@@ -2268,18 +2248,8 @@ static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
  * TCP/UDP API when a session is needed). wg_mgr task only: it walks peers[]
  * and drives WireGuard handshake state, both owned by this task.
  *
- * Dual-path strategy:
- * 1. DERP: Always send via DERP relay (reliable, works through all NATs)
- * 2. Direct: If DISCO has discovered a direct endpoint, ALSO send the
- *    handshake init directly to the peer's UDP port. This is critical
- *    because the direct path hits magicsock's receiveIPv4() handler which
- *    calls noteRecvActivity() → maybeReconfigWireguardLocked() to re-add
- *    trimmed peers to wireguard-go. The DERP path alone does NOT trigger
- *    this re-add for WG handshake packets, so idle peers silently drop
- *    DERP-only handshake inits.
- *
- * The direct handshake arrives at the peer's magicsock UDP socket, wakes
- * the lazy peer, and wireguard-go processes the init and responds. */
+ * Use one path per initiation. Prefer a still-trusted DISCO endpoint:
+ * direct traffic can wake a peer trimmed out of wireguard-go by magicsock. */
 static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     if (!ml || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
 
@@ -2295,34 +2265,30 @@ static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip)
     err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL);
     if (is_up == ERR_OK) return ESP_OK;
 
-    /* Path 1: DERP (reliable fallback) */
-    wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
-    ESP_LOGI(TAG, "WG handshake triggered (DERP) to %s", p->hostname);
-
-    /* Path 2: Direct UDP (if DISCO has a known endpoint).
-     * This wakes the peer's magicsock via receiveIPv4 → noteRecvActivity.
-     * Set connect_ip first, then call wireguardif_connect which copies
-     * connect_ip → ip and starts a second handshake to the direct endpoint. */
-    if (p->best_ip != 0 && p->best_port != 0) {
+    u8_t wg_idx = (u8_t)p->wg_peer_index;
+    err_t err;
+    if (!ml_at_socket_is_ready() && disco_has_udp_path(ml) &&
+        p->has_direct_path && ml_get_time_ms() <= p->trust_until_ms &&
+        p->best_ip != 0 && p->best_port != 0) {
         ip_addr_t ep_ip;
         IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
         ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->best_ip));
-        /* Only connect if wireguardif took the address: on ERR_ARG (not a
-         * valid underlay endpoint) connect would re-force the previous
-         * connect_ip instead. */
-        if (wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                        &ep_ip, p->best_port) != ERR_OK) {
-            return ESP_OK;
+        err = wireguardif_update_endpoint(netif, wg_idx, &ep_ip, p->best_port);
+        if (err == ERR_OK) {
+            err = wireguardif_connect(netif, wg_idx);
+            if (err != ERR_OK) {
+                ESP_LOGW(TAG, "WG direct handshake request for %s failed (%d)", p->hostname, err);
+            }
+            return err == ERR_OK ? ESP_OK : ESP_FAIL;
         }
-        wireguardif_connect(netif, (u8_t)p->wg_peer_index);
-        ESP_LOGI(TAG, "WG handshake triggered (direct) to %s at %d.%d.%d.%d:%d",
-                 p->hostname,
-                 (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
-                 (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
-                 (int)p->best_port);
+        ESP_LOGW(TAG, "WG refused direct endpoint for %s (%d), using DERP", p->hostname, err);
     }
 
-    return ESP_OK;
+    err = wireguardif_connect_derp(netif, wg_idx);
+    if (err != ERR_OK) {
+        ESP_LOGW(TAG, "WG DERP handshake request for %s failed (%d)", p->hostname, err);
+    }
+    return err == ERR_OK ? ESP_OK : ESP_FAIL;
 }
 
 /* Publish which peers have a usable session, for ml_wg_mgr_peer_is_up() on
@@ -2402,14 +2368,13 @@ static void disco_periodic_probes(microlink_t *ml) {
             /* Only do DERP fallback + re-probe for allowed peers.
              * Non-allowed peers just get their state cleaned above. */
             if (peer_allowed) {
-                /* Re-initiate DERP handshake only if we have an active WG session. */
+                /* Move data and pending retries to DERP without starting a handshake. */
                 if (ml->wg_netif && p->wg_peer_index >= 0) {
                     struct netif *netif = (struct netif *)ml->wg_netif;
-                    err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index,
-                                                           NULL, NULL);
-                    if (is_up == ERR_OK) {
-                        wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
-                        ESP_LOGI(TAG, "  WG session active, falling back to DERP for %s", p->hostname);
+                    ip_addr_t derp_ip = IPADDR4_INIT(0);
+                    err_t err = wireguardif_set_endpoint(netif, (u8_t)p->wg_peer_index, &derp_ip, 0);
+                    if (err != ERR_OK) {
+                        ESP_LOGW(TAG, "WG DERP endpoint update for %s failed (%d)", p->hostname, err);
                     }
                 }
 
