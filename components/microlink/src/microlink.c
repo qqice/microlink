@@ -824,8 +824,15 @@ esp_err_t microlink_rebind(microlink_t *ml) {
     vTaskDelay(pdMS_TO_TICKS(200));
 
     /* Step 5: Recreate DISCO UDP socket on the new interface */
+    esp_err_t rebind_err = ESP_OK;
 #ifdef CONFIG_ML_ZERO_COPY_WG
-    ml_zerocopy_deinit(ml);
+    rebind_err = ml_zerocopy_deinit(ml);
+    if (rebind_err != ESP_OK) {
+        /* The old PCB is still registered. Do not create a replacement
+         * socket; a later rebind will retry removing the parked PCB. */
+        ml->disco_local_port = 0;
+        goto rebind_wg_update;
+    }
     if (ml_zerocopy_init(ml) == ESP_OK) {
         ESP_LOGI(TAG, "Rebind: zero-copy DISCO PCB recreated");
         goto rebind_wg_update;
@@ -862,6 +869,7 @@ rebind_wg_update:
 #endif
     /* Step 6: Update WG output mode for new transport */
     ml_wg_mgr_update_transport(ml);
+    if (rebind_err != ESP_OK) return rebind_err;
 
     ESP_LOGI(TAG, "=== Rebind complete — waiting for coord+DERP reconnect ===");
     return ESP_OK;
